@@ -16,6 +16,7 @@ const char* stateName(RobotState s) {
         case RobotState::Queued: return "queued";
         case RobotState::Charging: return "charging";
         case RobotState::Done: return "done";
+        case RobotState::Dead: return "dead";
     }
     return "?";
 }
@@ -65,7 +66,7 @@ std::string Simulator::xy(int cell) const {
 }
 
 void Simulator::resetProgress(Robot& r) {
-    r.bestDist = dist_.get(r.goal, r.pos);
+    r.bestDist = dist_.cost(r.goal, r.pos);
     r.lastProgress = t_;
     r.stallFlagged = false;
 }
@@ -77,6 +78,11 @@ void Simulator::resetProgress(Robot& r) {
 // it (Done). Everyone behind it is Queued and waits on a claimed cell nearby.
 
 // Steps of charging needed to go from `battery` to full.
+// Battery a robot uses driving from `from` to `to` along the cheapest path.
+double Simulator::tripBattery(int to, int from) const {
+    return dist_.cost(to, from) * p_.moveCost;
+}
+
 int Simulator::chargeSteps(double battery) const {
     const double missing = p_.batteryCapacity - battery;
     return missing <= 0.0 ? 0 : static_cast<int>(std::ceil(missing / p_.chargeRate));
@@ -98,7 +104,7 @@ int Simulator::availableIn(int c, int self) const {
         const Robot& q = robots_[id];
         if (q.state == RobotState::Done) { t = std::max(t, 1); continue; }  // parked: makes room
         const int travel = dist_.get(c, q.pos);
-        t = std::max(t, travel) + chargeSteps(q.battery - travel * p_.moveCost);
+        t = std::max(t, travel) + chargeSteps(q.battery - tripBattery(c, q.pos));
     }
     return t;
 }
@@ -110,7 +116,8 @@ Simulator::ChargeOption Simulator::evalCharger(const Robot& r, int c, int from, 
     o.travel = dist_.get(c, from);
     if (o.travel >= DistanceTable::kInf) { o.cost = DistanceTable::kInf; return o; }
     o.wait = std::max(0, availableIn(c, r.id) - delay - o.travel);
-    o.cost = o.travel * p_.moveCost + waitBattery(o.wait);
+    o.travelCost = tripBattery(c, from);
+    o.cost = o.travelCost + waitBattery(o.wait);
     return o;
 }
 
@@ -145,8 +152,8 @@ void Simulator::headToCharger(Robot& r) {
     r.goal = r.charger;
     if (r.state == RobotState::Done) return;  // parking on it
     if (r.pos == r.charger) {
+        if (r.state != RobotState::Charging) ++r.charges;
         r.state = RobotState::Charging;
-        ++r.charges;
     } else {
         r.state = RobotState::ToCharger;
     }
@@ -236,7 +243,7 @@ void Simulator::yieldIfCritical(Robot& r) {
     const int c = r.charger;
     std::deque<int>& q = queue_[c];
     if (q.empty() || q.front() == r.id) return;
-    const double toCharger = dist_.get(c, r.pos) * p_.moveCost;
+    const double toCharger = tripBattery(c, r.pos);
     if (r.battery >= toCharger + p_.criticalReserve) return;
     Robot& front = robots_[q.front()];
     if (front.state == RobotState::Done) return;  // it moves off by itself
@@ -270,7 +277,7 @@ void Simulator::assignNext(Robot& r) {
             ++r.tasksSkipped;
             continue;
         }
-        const double need = toTask * p_.moveCost + after.cost + p_.batteryMargin;
+        const double need = tripBattery(task, r.pos) + after.cost + p_.batteryMargin;
         // A full robot goes anyway: charging more can't help, and checkReturn() still protects it.
         if (r.battery >= need || r.battery >= p_.batteryCapacity) {
             leaveQueue(r);
@@ -282,9 +289,8 @@ void Simulator::assignNext(Robot& r) {
 
         // Not enough battery from here: charge first. Would a full charge there do?
         const ChargeOption dock = chooseCharger(r);
-        const int dockToTask = dock.charger < 0 ? DistanceTable::kInf : dist_.get(task, dock.charger);
-        const double needFull =
-            (static_cast<double>(dockToTask) + after.travel) * p_.moveCost + p_.batteryMargin;
+        const double dockToTask = dock.charger < 0 ? DistanceTable::kInf : tripBattery(task, dock.charger);
+        const double needFull = dockToTask + after.travelCost + p_.batteryMargin;
         if (needFull > p_.batteryCapacity) {
             std::printf("[t=%4d] robot %d: task %s needs %.0f battery > capacity, skipped\n",
                         t_, r.id, xy(task).c_str(), needFull);
@@ -323,7 +329,7 @@ void Simulator::assignNext(Robot& r) {
     for (int c : grid_.chargers) {
         if (!queue_[c].empty()) continue;
         const int d = dist_.get(c, r.pos);
-        if (d * p_.moveCost + p_.batteryMargin > r.battery) continue;
+        if (tripBattery(c, r.pos) + p_.batteryMargin > r.battery) continue;
         if (d < bestDist) { best = c; bestDist = d; }
     }
     if (best != -1) joinQueue(r, best);
@@ -347,8 +353,42 @@ void Simulator::checkReturn(Robot& r) {
                     xy(r.tasks.front()).c_str());
 }
 
+// A robot that owns a charger (driving to it or charging) but is standing on a
+// different charger cell takes that one instead when it can: if nobody is using
+// it, or if its owner is standing on this robot's charger (the two swap). Without
+// the swap, two robots on each other's chargers in a dead end (a bay partly
+// blocked by dead robots) can never trade places.
+void Simulator::adoptChargerUnderfoot() {
+    for (Robot& a : robots_) {
+        const bool owns = a.state == RobotState::ToCharger || a.state == RobotState::Charging;
+        if (!owns || a.charger == -1 || a.pos == a.charger || grid_.cells[a.pos] != Cell::Charger) continue;
+        const int here = a.pos, mine = a.charger;
+        std::deque<int>& q = queue_[here];
+        if (q.empty()) {
+            if (p_.verbose)
+                std::printf("[t=%4d] robot %d: charger %s is free and under it, switching from %s\n",
+                            t_, a.id, xy(here).c_str(), xy(mine).c_str());
+            joinQueue(a, here);  // front of an empty queue: starts charging here
+            continue;
+        }
+        Robot& b = robots_[q.front()];
+        const bool bOwns = b.state == RobotState::ToCharger || b.state == RobotState::Charging;
+        if (!bOwns || b.pos != mine || queue_[mine].empty() || queue_[mine].front() != a.id) continue;
+        queue_[mine].front() = b.id;
+        q.front() = a.id;
+        a.charger = here;
+        b.charger = mine;
+        headToCharger(a);
+        headToCharger(b);
+        if (p_.verbose)
+            std::printf("[t=%4d] robots %d and %d: standing on each other's chargers, swapping them\n",
+                        t_, a.id, b.id);
+    }
+}
+
 // React to where robots are now: task completed, charger reached, charging done.
 void Simulator::updateGoals() {
+    adoptChargerUnderfoot();
     for (Robot& r : robots_) {
         switch (r.state) {
             case RobotState::ToTask:
@@ -401,6 +441,8 @@ void Simulator::updateGoals() {
                     }
                 }
                 break;
+            case RobotState::Dead:
+                break;
             case RobotState::Done:
                 if (r.pos == r.charger) r.battery = std::min(p_.batteryCapacity, r.battery + p_.chargeRate);
                 if (r.pos == r.goal && r.finishTime < 0) {
@@ -415,8 +457,10 @@ void Simulator::updateGoals() {
 }
 
 bool Simulator::allFinished() const {
-    for (const Robot& r : robots_)
+    for (const Robot& r : robots_) {
+        if (r.state == RobotState::Dead) continue;
         if (r.state != RobotState::Done || r.pos != r.goal) return false;
+    }
     return true;
 }
 
@@ -452,11 +496,35 @@ bool Simulator::validate(const Config& from, const Config& to, std::string* why)
             return false;
         }
     }
+    // Dead robots must not move.
+    for (size_t i = 0; i < from.size(); ++i) {
+        if (robots_[i].state == RobotState::Dead && to[i] != from[i]) {
+            *why = "dead robot " + std::to_string(i) + " was moved";
+            return false;
+        }
+    }
+    // Crossing conflict: two diagonal moves across the same 2x2 square. Only
+    // robots that start on one of the two corner cells can cross robot i.
+    for (size_t i = 0; i < from.size(); ++i) {
+        if (!grid_.isDiagonal(from[i], to[i])) continue;
+        const int corners[2] = {grid_.index(grid_.xOf(to[i]), grid_.yOf(from[i])),
+                                grid_.index(grid_.xOf(from[i]), grid_.yOf(to[i]))};
+        for (int corner : corners) {
+        const int k = occNow[corner];
+        if (k != -1 && grid_.crosses(from[i], to[i], from[k], to[k])) {
+            std::ostringstream s;
+            s << "crossing conflict: robots " << i << " (" << xy(from[i]) << " -> " << xy(to[i])
+              << ") and " << k << " (" << xy(from[k]) << " -> " << xy(to[k]) << ")";
+            *why = s.str();
+            return false;
+        }
+        }
+    }
     return true;
 }
 
 void Simulator::checkProgress(Robot& r) {
-    const int d = dist_.get(r.goal, r.pos);
+    const double d = dist_.cost(r.goal, r.pos);
     if (d < r.bestDist || d == 0) {  // sitting on the goal counts as progress
         r.bestDist = d;
         r.lastProgress = t_;
@@ -518,7 +586,8 @@ bool Simulator::run() {
             const bool charging = r.state == RobotState::Charging && r.pos == r.charger;
             const bool entering = r.state == RobotState::ToCharger && dist_.get(r.charger, r.pos) <= p_.bayReach;
             const bool leaving = onCharger && r.pos != r.charger && r.state != RobotState::Charging;
-            if (charging && r.battery < p_.noPushBelow) urgent[i] = 3;
+            if (r.state == RobotState::Dead) urgent[i] = MAPFPlanner::kFrozen;
+            else if (charging && r.battery < p_.noPushBelow) urgent[i] = 3;
             else if (charging || entering || leaving) urgent[i] = 2;
             else if (r.state == RobotState::ToCharger || r.state == RobotState::Queued ||
                      r.state == RobotState::Charging) urgent[i] = 1;
@@ -535,13 +604,16 @@ bool Simulator::run() {
         }
 
         ++t_;
+        std::vector<int> died;
         for (size_t i = 0; i < robots_.size(); ++i) {
             Robot& r = robots_[i];
+            if (r.state == RobotState::Dead) continue;
             const bool moved = next[i] != r.pos;
+            const int prev = r.pos;
             r.pos = next[i];
             if (moved) {
                 ++r.moves;
-                r.battery -= p_.moveCost;
+                r.battery -= grid_.isDiagonal(prev, r.pos) ? p_.diagMoveCost : p_.moveCost;
             } else if (grid_.cells[r.pos] != Cell::Charger && r.state != RobotState::Done) {
                 // Waiting off a charging station: every waitStepsPerCost steps cost waitCost.
                 // (A finished robot sitting still is switched off and uses nothing.)
@@ -550,20 +622,71 @@ bool Simulator::run() {
                     r.battery -= p_.waitCost;
                 }
             }
+            // Out of battery: dead, unless it just reached its own charger (it plugs in).
             if (r.battery <= 0.0) {
                 r.battery = 0.0;
-                if (!r.depletedFlagged) {
-                    r.depletedFlagged = true;
-                    std::printf("[t=%4d] WARNING robot %d: battery depleted\n", t_, r.id);
-                }
+                const bool docking = r.state == RobotState::ToCharger && r.pos == r.charger;
+                if (!docking) died.push_back(r.id);
             }
+            for (const auto& [id, at] : p_.kills)
+                if (id == r.id && at == t_ && (died.empty() || died.back() != r.id)) died.push_back(r.id);
             checkProgress(r);
         }
+        for (int id : died) {
+            Robot& r = robots_[id];
+            kill(r, r.battery <= 0.0 ? "battery depleted" : "breakdown (--kill)");
+        }
+        if (!died.empty()) replanAfterDeath();
         writeCsv();
 
         if (p_.showEvery > 0 && t_ % p_.showEvery == 0) printMap(std::cout);
     }
-    return finished_;
+    return finished_ && deaths_ == 0;
+}
+
+// Robot r stops for good where it is. Its cell becomes an obstacle for path
+// planning, it leaves its charger queue (the next robot moves up), and its
+// remaining goals are lost.
+void Simulator::kill(Robot& r, const char* cause) {
+    leaveQueue(r);
+    releaseSpot(r);
+    r.state = RobotState::Dead;
+    r.goal = r.pos;
+    r.deathTime = t_;
+    ++deaths_;
+    dist_.block(r.pos);
+    std::printf("[t=%4d] ROBOT %d DIED at %s: %s, battery %.1f, %zu goal(s) lost\n",
+                t_, r.id, xy(r.pos).c_str(), cause, r.battery, r.tasks.size());
+}
+
+// After a death the map has a new obstacle. Robots whose charger, waiting or
+// parking cell, or task is now blocked or cut off choose again; everyone's
+// progress tracking restarts, since path costs changed.
+void Simulator::replanAfterDeath() {
+    auto unreachable = [&](int goal, int from) { return dist_.get(goal, from) >= DistanceTable::kInf; };
+    for (Robot& r : robots_) {
+        if (r.state == RobotState::Dead) continue;
+        if (r.charger != -1 && unreachable(r.charger, r.pos)) {
+            if (p_.verbose)
+                std::printf("[t=%4d] robot %d: charger %s is blocked, choosing again\n",
+                            t_, r.id, xy(r.charger).c_str());
+            leaveQueue(r);
+            if (r.state == RobotState::Done) goPark(r);
+            else assignNext(r);  // takes its task if it can afford it, else queues elsewhere
+        } else if (r.spot != -1 && unreachable(r.spot, r.pos)) {
+            if (r.state == RobotState::Queued) {
+                const int spot = claimSpot(r, r.charger, p_.waitClearance);
+                r.goal = spot != -1 ? spot : r.pos;
+            } else {
+                goPark(r);
+            }
+        } else if (r.state == RobotState::ToTask && unreachable(r.goal, r.pos)) {
+            if (p_.verbose)
+                std::printf("[t=%4d] robot %d: task %s is blocked\n", t_, r.id, xy(r.goal).c_str());
+            assignNext(r);  // skips the unreachable task
+        }
+        resetProgress(r);
+    }
 }
 
 void Simulator::printMap(std::ostream& os) const {
@@ -584,8 +707,9 @@ void Simulator::printMap(std::ostream& os) const {
 }
 
 void Simulator::printReport(std::ostream& os) const {
-    int done = 0, total = 0, moves = 0, stalls = 0, skipped = 0, queued = 0;
+    int done = 0, total = 0, moves = 0, stalls = 0, skipped = 0, queued = 0, lost = 0;
     for (const Robot& r : robots_) {
+        if (r.state == RobotState::Dead) lost += static_cast<int>(r.tasks.size());
         done += r.tasksDone;
         total += r.totalTasks;
         moves += r.moves;
@@ -594,10 +718,14 @@ void Simulator::printReport(std::ostream& os) const {
         queued += r.queuedSteps;
     }
     os << "\n=== RESULT (" << planner_.name() << ") ===\n";
-    os << "all robots finished : " << (finished_ ? "yes" : "no") << "\n";
+    os << "all robots finished : " << (finished_ && deaths_ == 0 ? "yes" : "no") << "\n";
+    os << "robots died         : " << deaths_ << "\n";
+    if (deaths_ > 0)
+        os << "survivors finished  : " << (finished_ ? "yes" : "no") << "\n";
     os << "makespan (steps)    : " << t_ << "\n";
     os << "goals reached       : " << done << " / " << total;
     if (skipped) os << "  (" << skipped << " skipped)";
+    if (lost) os << "  (" << lost << " lost with dead robots)";
     os << "\n";
     os << "throughput          : " << std::fixed << std::setprecision(3)
        << (t_ > 0 ? static_cast<double>(done) / t_ : 0.0) << " goals/step\n";
@@ -605,6 +733,7 @@ void Simulator::printReport(std::ostream& os) const {
     os << "steps spent queued  : " << queued << "\n";
     os << "stall warnings      : " << stalls << "\n\n";
     os << " id  start     goals   moves  charges  battery  finished_at  stalls\n";
+    // finished_at shows "died N" for a robot that died at step N.
     for (const Robot& r : robots_) {
         std::ostringstream start;
         start << '(' << grid_.xOf(r.start) << ',' << grid_.yOf(r.start) << ')';
@@ -612,6 +741,8 @@ void Simulator::printReport(std::ostream& os) const {
            << std::setw(3) << r.tasksDone << '/' << std::left << std::setw(4) << r.totalTasks << std::right
            << std::setw(6) << r.moves << std::setw(9) << r.charges
            << std::setw(9) << std::setprecision(0) << r.battery
-           << std::setw(13) << r.finishTime << std::setw(8) << r.stalls << '\n';
+           << std::setw(13)
+           << (r.deathTime >= 0 ? "died " + std::to_string(r.deathTime) : std::to_string(r.finishTime))
+           << std::setw(8) << r.stalls << '\n';
     }
 }

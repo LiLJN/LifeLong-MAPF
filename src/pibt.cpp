@@ -40,6 +40,10 @@ Config PIBT::step(const Config& cur, const std::vector<int>& goals,
 
     next_.assign(n, -1);
     for (int i = 0; i < n; ++i) occNow_[cur[i]] = i;
+    // Dead robots stay put: reserve their cells before anyone is planned, so
+    // nobody can push them or move onto them.
+    for (int i = 0; i < n; ++i)
+        if (urgent_[i] >= kFrozen) { next_[i] = cur[i]; occNext_[cur[i]] = i; }
     for (int i : order)
         if (next_[i] == -1) plan(i, cur, goals);
 
@@ -56,13 +60,16 @@ bool PIBT::plan(int i, const Config& cur, const std::vector<int>& goals) {
     const int goal = goals[i];
 
     // Candidates: neighbors + wait, best first. Shuffle first so ties break randomly,
-    // then prefer cells closer to the goal, then cells nobody is standing on.
+    // then prefer cells with a cheaper path to the goal, then a straight move over
+    // a diagonal one (a diagonal move costs more), then cells nobody is standing on.
     std::vector<int> cands = grid_.neighbors(here);
     cands.push_back(here);
     std::shuffle(cands.begin(), cands.end(), rng_);
     std::stable_sort(cands.begin(), cands.end(), [&](int a, int b) {
-        const int da = dist_.get(goal, a), db = dist_.get(goal, b);
+        const double da = dist_.cost(goal, a), db = dist_.cost(goal, b);
         if (da != db) return da < db;
+        const bool diagA = grid_.isDiagonal(here, a), diagB = grid_.isDiagonal(here, b);
+        if (diagA != diagB) return diagB;
         const bool oa = occNow_[a] != -1 && occNow_[a] != i;
         const bool ob = occNow_[b] != -1 && occNow_[b] != i;
         return oa < ob;
@@ -72,6 +79,7 @@ bool PIBT::plan(int i, const Config& cur, const std::vector<int>& goals) {
         if (occNext_[v] != -1) continue;           // already reserved for next step
         const int j = occNow_[v];                  // robot currently on v, if any
         if (j != -1 && j != i && next_[j] == here) continue;  // would swap head-on with j
+        if (crossesDecided(i, here, v, cur)) continue;          // would cross a diagonal move
 
         next_[i] = v;
         occNext_[v] = i;
@@ -85,5 +93,20 @@ bool PIBT::plan(int i, const Config& cur, const std::vector<int>& goals) {
     // No valid cell: stay put and tell whoever pushed us that the push failed.
     next_[i] = here;
     occNext_[here] = i;
+    return false;
+}
+
+// True if moving here->v diagonally would cut across a robot that has already
+// decided the opposite diagonal of the same 2x2 square. Robots that have not
+// decided yet check against this move when they decide.
+bool PIBT::crossesDecided(int i, int here, int v, const Config& cur) const {
+    if (!grid_.isDiagonal(here, v)) return false;
+    const int corners[2] = {grid_.index(grid_.xOf(v), grid_.yOf(here)),
+                            grid_.index(grid_.xOf(here), grid_.yOf(v))};
+    for (int c : corners) {
+        const int k = occNow_[c];
+        if (k != -1 && k != i && next_[k] != -1 && grid_.crosses(here, v, cur[k], next_[k]))
+            return true;
+    }
     return false;
 }

@@ -14,6 +14,11 @@ Usage (from the final_project folder):
 Animation keys: space = pause/resume, left/right arrow = step one timestep,
                up/down arrow = faster/slower.
     python3 visualization/visualize.py --paused           # start paused, step with arrows
+    python3 visualization/visualize.py --smooth 1         # no in-between frames (jump per step)
+
+Robots glide between cells: each simulation step is drawn as several frames
+(--smooth, default 10), capped at --max-frame-rate frames per second, so at high
+--fps fewer in-between frames are drawn.
 """
 
 import argparse
@@ -40,6 +45,7 @@ STATE_STYLE = {  # state -> (marker edge colour, short label)
     "queued": ("#ff7f0e", "queued"),
     "charging": ("#2ca02c", "charging"),
     "done": ("#999999", "done"),
+    "dead": ("#7b2cbf", "dead"),
 }
 
 
@@ -124,19 +130,34 @@ def plot_static(grid, T, robots, data, states, sel, colors):
         ax.plot(xs, ys, "-", color=colors[i], lw=1.6, alpha=0.8, label=f"robot {robots[i]}")
         ax.plot(xs[0], ys[0], "o", color=colors[i], ms=9, mec="black")
         ax.plot(xs[-1], ys[-1], "s", color=colors[i], ms=8, mec="black")
+        if states[-1][i] == "dead":
+            ax.plot(xs[-1], ys[-1], "x", color="black", ms=14, mew=3)
         # goal cells the robot was heading to while on task
         goals = {(int(gx), int(gy)) for gx, gy, s in
                  zip(data["gx"][:, i], data["gy"][:, i], [st[i] for st in states])
                  if s == "to_task"}
         for gx, gy in goals:
             ax.plot(gx, gy, "*", color=colors[i], ms=12, mec="black", mew=0.6)
-    ax.set_title(f"Robot paths over {T - 1} steps   (o start, ■ end, ★ task goals)")
+    ax.set_title(f"Robot paths over {T - 1} steps   (o start, ■ end, ✕ died, ★ task goals)")
     ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1), fontsize=8)
     fig.tight_layout()
     return fig
 
 
 # ---------------------------------------------------------------- animation
+def lerp(arr, t):
+    """Row of arr at fractional time t, linearly interpolated between steps."""
+    i0 = int(np.floor(t))
+    i1 = min(i0 + 1, arr.shape[0] - 1)
+    f = t - i0
+    return arr[i0] * (1 - f) + arr[i1] * f
+
+
+def frames_per_step(args):
+    """In-between frames per simulation step, limited by the frame-rate cap."""
+    return max(1, min(args.smooth, int(args.max_frame_rate // max(args.fps, 1e-9))))
+
+
 def animate(grid, T, robots, data, states, sel, colors, args):
     n = len(robots)
     cap = args.battery or max(data["battery"].max(), 1.0)
@@ -155,10 +176,12 @@ def animate(grid, T, robots, data, states, sel, colors, args):
                       c=[colors[i] for i in sel], edgecolors="black", linewidths=1.5, zorder=5)
     labels = [ax.text(0, 0, str(robots[i]), ha="center", va="center", fontsize=7,
                       fontweight="bold", color="white", zorder=6) for i in sel]
+    dead = ax.scatter(np.zeros(len(sel)), np.zeros(len(sel)), marker="x", s=320,
+                      c="black", linewidths=2.5, zorder=7)  # cross over dead robots
     title = ax.set_title("")
     ax.legend(handles=[Patch(fc="#5b5b5b", label="shelf"), Patch(fc="#cfe8cf", label="charger")]
               + [Patch(fc="white", ec=c, lw=2, label=lbl) for c, lbl in STATE_STYLE.values()],
-              loc="upper center", bbox_to_anchor=(0.5, -0.06), ncol=6, fontsize=8, frameon=False)
+              loc="upper center", bbox_to_anchor=(0.5, -0.06), ncol=8, fontsize=8, frameon=False)
 
     # battery panel
     ypos = np.arange(len(sel))
@@ -174,36 +197,44 @@ def animate(grid, T, robots, data, states, sel, colors, args):
     state = {"t": 0, "paused": args.paused}
 
     def draw(t):
-        t = int(np.clip(t, 0, T - 1))
-        lo = 0 if args.trail < 0 else max(0, t - args.trail)
-        xy = np.column_stack([data["x"][t, sel], data["y"][t, sel]])
-        gxy = np.column_stack([data["gx"][t, sel], data["gy"][t, sel]])
+        t = float(np.clip(t, 0, T - 1))
+        i0 = int(np.floor(t))  # last completed step: states and goals come from it
+        lo = 0 if args.trail < 0 else max(0, i0 - args.trail)
+        xy = np.column_stack([lerp(data["x"], t)[sel], lerp(data["y"], t)[sel]])
+        gxy = np.column_stack([data["gx"][i0, sel], data["gy"][i0, sel]])
+        batt = lerp(data["battery"], t)
         bots.set_offsets(xy)
-        bots.set_edgecolors([STATE_STYLE.get(states[t][i], ("black",))[0] for i in sel])
-        show_goal = [states[t][i] == "to_task" for i in sel]
+        bots.set_edgecolors([STATE_STYLE.get(states[i0][i], ("black",))[0] for i in sel])
+        show_goal = [states[i0][i] == "to_task" for i in sel]
         goals.set_offsets(np.where(np.array(show_goal)[:, None], gxy, np.nan))
+        is_dead = np.array([states[i0][i] == "dead" for i in sel])
+        dead.set_offsets(np.where(is_dead[:, None], xy, np.nan))
         for k, i in enumerate(sel):
-            trails[k].set_data(data["x"][lo:t + 1, i], data["y"][lo:t + 1, i])
+            # trail = cells visited so far, ending at the robot's current (gliding) position
+            trails[k].set_data(np.append(data["x"][lo:i0 + 1, i], xy[k, 0]),
+                               np.append(data["y"][lo:i0 + 1, i], xy[k, 1]))
             labels[k].set_position(xy[k])
             if show_goal[k]:
                 goal_lines[k].set_data([xy[k, 0], gxy[k, 0]], [xy[k, 1], gxy[k, 1]])
             else:
                 goal_lines[k].set_data([], [])
-            b = data["battery"][t, i]
+            b = batt[i]
             bars[k].set_width(b)
-            bars[k].set_alpha(0.35 if states[t][i] == "done" else 0.9)
-            lbl = STATE_STYLE.get(states[t][i], ("", states[t][i]))[1]
-            bar_text[k].set_text(f"{b:.0f}  {int(data['tasks'][t, i])} done  {lbl}")
-        total = int(data["tasks"][t].sum())
-        title.set_text(f"t = {t} / {T - 1}    goals reached = {total}"
+            bars[k].set_alpha(0.35 if states[i0][i] in ("done", "dead") else 0.9)
+            lbl = STATE_STYLE.get(states[i0][i], ("", states[i0][i]))[1]
+            bar_text[k].set_text(f"{data['battery'][i0, i]:.0f}  {int(data['tasks'][i0, i])} done  {lbl}")
+        total = int(data["tasks"][i0].sum())
+        title.set_text(f"t = {i0} / {T - 1}    goals reached = {total}"
                        + ("    [paused]" if state["paused"] else ""))
-        return [bots, goals, title, *trails, *goal_lines, *labels, *bars, *bar_text]
+        return [bots, goals, dead, title, *trails, *goal_lines, *labels, *bars, *bar_text]
 
     if args.save:
-        frames = range(0, T, args.every)
-        anim = animation.FuncAnimation(fig, draw, frames=frames, interval=1000 / args.fps, blit=False)
+        sub = frames_per_step(args)
+        frames = list(np.arange(0, T - 1, args.every / sub)) + [T - 1]
+        rate = args.fps * sub
+        anim = animation.FuncAnimation(fig, draw, frames=frames, interval=1000 / rate, blit=False)
         ext = os.path.splitext(args.save)[1].lower()
-        writer = animation.PillowWriter(fps=args.fps) if ext == ".gif" else animation.FFMpegWriter(fps=args.fps)
+        writer = animation.PillowWriter(fps=rate) if ext == ".gif" else animation.FFMpegWriter(fps=rate)
         print(f"saving {len(frames)} frames to {args.save} ...")
         anim.save(args.save, writer=writer, dpi=args.dpi)
         print("done")
@@ -213,24 +244,27 @@ def animate(grid, T, robots, data, states, sel, colors, args):
         while True:
             yield state["t"]
             if not state["paused"]:
-                state["t"] = (state["t"] + args.every) if state["t"] < T - 1 else 0
+                nxt = state["t"] + args.every / frames_per_step(args)
+                state["t"] = min(nxt, T - 1) if state["t"] < T - 1 else 0.0
 
     def on_key(event):
         if event.key == " ":
             state["paused"] = not state["paused"]
-        elif event.key == "right":
-            state["t"] = min(T - 1, state["t"] + 1)
+        elif event.key == "right":  # jump to the next whole step
+            state["t"] = float(min(T - 1, np.floor(state["t"]) + 1))
         elif event.key == "left":
-            state["t"] = max(0, state["t"] - 1)
+            state["t"] = float(max(0, np.ceil(state["t"]) - 1))
         elif event.key in ("up", "down"):
             args.fps = min(60, args.fps * 1.5) if event.key == "up" else max(0.5, args.fps / 1.5)
-            anim.event_source.interval = 1000 / args.fps
-            print(f"fps = {args.fps:.1f}")
+            anim.event_source.interval = 1000 / (args.fps * frames_per_step(args))
+            print(f"fps = {args.fps:.1f} steps/s, {frames_per_step(args)} frames per step")
         draw(state["t"])
         fig.canvas.draw_idle()
 
     fig.canvas.mpl_connect("key_press_event", on_key)
-    anim = animation.FuncAnimation(fig, draw, frames=frames, interval=1000 / args.fps,
+    state["t"] = 0.0
+    anim = animation.FuncAnimation(fig, draw, frames=frames,
+                                   interval=1000 / (args.fps * frames_per_step(args)),
                                    blit=False, cache_frame_data=False)
     return anim
 
@@ -243,9 +277,13 @@ def main():
     p.add_argument("--static", action="store_true", help="plot all paths in one image instead of animating")
     p.add_argument("--save", help="save to file (.gif/.mp4 for animation, .png/.pdf for --static)")
     p.add_argument("--robots", type=int, nargs="+", help="only show these robot ids")
-    p.add_argument("--fps", type=float, default=2, help="animation frames per second (default 2)")
+    p.add_argument("--fps", type=float, default=2, help="simulation steps shown per second (default 2)")
+    p.add_argument("--smooth", type=int, default=10,
+                   help="frames drawn per simulation step, 1 = jump cell to cell (default 10)")
+    p.add_argument("--max-frame-rate", type=float, default=20,
+                   help="cap on drawn frames per second; fewer in-between frames at high --fps (default 20)")
     p.add_argument("--paused", action="store_true", help="start paused; step with the arrow keys")
-    p.add_argument("--every", type=int, default=1, help="advance this many steps per frame (default 1)")
+    p.add_argument("--every", type=int, default=1, help="simulation steps per animated step; >1 skips ahead faster (default 1)")
     p.add_argument("--trail", type=int, default=15, help="trail length in steps, -1 = full path (default 15)")
     p.add_argument("--battery", type=float, help="battery capacity for the bar scale (default: max seen)")
     p.add_argument("--dpi", type=int, default=100)

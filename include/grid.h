@@ -2,16 +2,22 @@
 // Grid map, warehouse generator and goal-distance table.
 //
 // Coordinates are 0-indexed: x = column (0..width-1), y = row (0..height-1).
-// A cell id is y * width + x. Movement is 4-connected plus "wait".
+// A cell id is y * width + x. Movement is 8-connected plus "wait" (set
+// `connectivity = 4` and call finalize() again for 4-connected moves).
+// A diagonal move is only allowed when both cells it cuts past are free of
+// shelves, so robots never clip a shelf corner. Every move takes one step;
+// a diagonal move costs more battery (see DistanceTable::cost).
 
 #include <algorithm>
 #include <climits>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <queue>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 enum class Cell : char { Free = '.', Shelf = '@', Charger = 'C' };
@@ -21,6 +27,7 @@ public:
     int width = 0;
     int height = 0;
     std::vector<Cell> cells;
+    int connectivity = 8;       // 4 or 8; read by finalize()
 
     // Filled by finalize():
     std::vector<int> chargers;  // interleaved by corner: TL, TR, BL, BR, TL, ...
@@ -33,22 +40,38 @@ public:
     bool inBounds(int x, int y) const { return x >= 0 && y >= 0 && x < width && y < height; }
     bool passable(int id) const { return cells[id] != Cell::Shelf; }
     const std::vector<int>& neighbors(int id) const { return adj_[id]; }
+    bool isDiagonal(int a, int b) const { return xOf(a) != xOf(b) && yOf(a) != yOf(b); }
+
+    // True if the move a0->a1 and the move b0->b1 cross each other: both are
+    // diagonal moves across the same 2x2 square, in opposite diagonals.
+    bool crosses(int a0, int a1, int b0, int b1) const {
+        if (!isDiagonal(a0, a1) || !isDiagonal(b0, b1)) return false;
+        const int c1 = index(xOf(a1), yOf(a0)), c2 = index(xOf(a0), yOf(a1));
+        return (b0 == c1 && b1 == c2) || (b0 == c2 && b1 == c1);
+    }
 
     // Build adjacency, the pickup list and the charger list. Call after editing cells.
     void finalize() {
         adj_.assign(size(), {});
         pickups.clear();
-        const int dx[4] = {1, -1, 0, 0};
-        const int dy[4] = {0, 0, 1, -1};
+        const int dx[8] = {1, -1, 0, 0, 1, 1, -1, -1};
+        const int dy[8] = {0, 0, 1, -1, 1, -1, 1, -1};
+        const int dirs = connectivity == 8 ? 8 : 4;
+        auto open = [&](int x, int y) { return inBounds(x, y) && passable(index(x, y)); };
         for (int id = 0; id < size(); ++id) {
             if (!passable(id)) continue;
-            bool nextToShelf = false;
-            for (int k = 0; k < 4; ++k) {
-                const int nx = xOf(id) + dx[k], ny = yOf(id) + dy[k];
+            const int x = xOf(id), y = yOf(id);
+            bool nextToShelf = false;  // a shelf directly beside it (4-neighborhood)
+            for (int k = 0; k < dirs; ++k) {
+                const int nx = x + dx[k], ny = y + dy[k];
                 if (!inBounds(nx, ny)) continue;
-                const int n = index(nx, ny);
-                if (passable(n)) adj_[id].push_back(n);
-                else nextToShelf = true;
+                if (!passable(index(nx, ny))) {
+                    if (k < 4) nextToShelf = true;
+                    continue;
+                }
+                // Diagonal: both cells it cuts past must be open (no corner cutting).
+                if (k >= 4 && !(open(nx, y) && open(x, ny))) continue;
+                adj_[id].push_back(index(nx, ny));
             }
             if (nextToShelf && cells[id] == Cell::Free) pickups.push_back(id);
         }
@@ -145,13 +168,18 @@ inline Grid loadGrid(const std::string& path) {
     return g;
 }
 
-// True shortest-path distances to a goal (BFS from the goal), cached per goal.
-// This is the "heuristic" PIBT uses to rank moves, like compute_goal_cost in AStar3D.
+// Shortest-path distances to a goal, cached per goal. Two kinds:
+//   get(goal, from)  fewest steps (BFS). Used for time estimates and clearances.
+//   cost(goal, from) cheapest path when a straight move costs 1 and a diagonal
+//                    move costs `diagCost` (Dijkstra). PIBT ranks moves by it,
+//                    like compute_goal_cost in AStar3D, and times moveCost it is
+//                    the battery the trip uses.
 class DistanceTable {
 public:
     static constexpr int kInf = INT_MAX / 4;
 
-    explicit DistanceTable(const Grid& grid) : grid_(grid) {}
+    explicit DistanceTable(const Grid& grid, double diagCost = 1.5)
+        : grid_(grid), diagCost_(diagCost) {}
 
     int get(int goal, int from) {
         auto it = cache_.find(goal);
@@ -159,9 +187,49 @@ public:
         return it->second[from];
     }
 
+    double cost(int goal, int from) {
+        auto it = costCache_.find(goal);
+        if (it == costCache_.end()) it = costCache_.emplace(goal, dijkstra(goal)).first;
+        return it->second[from];
+    }
+
+    // Cost of one move a -> b (a neighbor): 1 straight, diagCost diagonal.
+    double moveCost(int a, int b) const { return grid_.isDiagonal(a, b) ? diagCost_ : 1.0; }
+
+    // Treat `cell` as an obstacle from now on (a robot broke down there): paths
+    // go around it, and it is unreachable as a goal. Clears the caches.
+    void block(int cell) {
+        if (blocked_.empty()) blocked_.assign(grid_.size(), 0);
+        blocked_[cell] = 1;
+        cache_.clear();
+        costCache_.clear();
+    }
+    bool blocked(int cell) const { return !blocked_.empty() && blocked_[cell]; }
+
 private:
+    std::vector<double> dijkstra(int goal) const {
+        std::vector<double> d(grid_.size(), kInf);
+        if (blocked(goal)) return d;
+        using Item = std::pair<double, int>;
+        std::priority_queue<Item, std::vector<Item>, std::greater<Item>> pq;
+        d[goal] = 0.0;
+        pq.push({0.0, goal});
+        while (!pq.empty()) {
+            const auto [du, u] = pq.top();
+            pq.pop();
+            if (du > d[u]) continue;
+            for (int v : grid_.neighbors(u)) {
+                if (blocked(v)) continue;
+                const double dv = du + moveCost(u, v);
+                if (dv < d[v]) { d[v] = dv; pq.push({dv, v}); }
+            }
+        }
+        return d;
+    }
+
     std::vector<int> bfs(int goal) const {
         std::vector<int> d(grid_.size(), kInf);
+        if (blocked(goal)) return d;
         std::queue<int> q;
         d[goal] = 0;
         q.push(goal);
@@ -169,6 +237,7 @@ private:
             const int u = q.front();
             q.pop();
             for (int v : grid_.neighbors(u)) {
+                if (blocked(v)) continue;
                 if (d[v] > d[u] + 1) { d[v] = d[u] + 1; q.push(v); }
             }
         }
@@ -176,5 +245,8 @@ private:
     }
 
     const Grid& grid_;
+    double diagCost_;
+    std::vector<char> blocked_;  // cell -> obstacle added at run time (empty = none)
     std::unordered_map<int, std::vector<int>> cache_;
+    std::unordered_map<int, std::vector<double>> costCache_;
 };

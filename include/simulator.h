@@ -17,9 +17,16 @@
 // (moves + expected waiting); if not, it pauses the task and goes to charge.
 // Robots that need to charge get a higher planner priority than everyone else,
 // and robots moving through a charging bay a higher one still (see run()).
+//
+// A robot whose battery reaches 0% dies (unless it has just arrived on its own
+// charger): it stops for good and becomes an obstacle, and its remaining goals
+// are lost. The fleet knows where it died, so paths are re-planned around that
+// cell, and robots whose task, charger or waiting cell is now blocked or cut off
+// pick another. --kill ID@T makes a robot break down on purpose, for testing.
 
 #include <deque>
 #include <fstream>
+#include <utility>
 #include <ostream>
 #include <string>
 #include <vector>
@@ -29,12 +36,14 @@
 
 struct SimParams {
     int maxSteps = 3000;
-    // Battery is in percent. A move costs 1%. Waiting is tracked per robot:
+    // Battery is in percent. A straight move costs 1%, a diagonal move 1.5%.
+    // Waiting is tracked per robot:
     // every `waitStepsPerCost` waited steps cost `waitCost`. Steps spent on a
     // charging station are not counted as waiting. Charging adds `chargeRate`
     // per step while the robot is on its charger.
     double batteryCapacity = 100.0;  // a full battery
-    double moveCost = 1.0;           // battery used per move
+    double moveCost = 1.0;           // battery used per straight move
+    double diagMoveCost = 1.5;       // battery used per diagonal move
     int waitStepsPerCost = 4;        // this many waited steps...
     double waitCost = 1.0;           // ...cost this much battery
     double chargeRate = 4.0;         // battery gained per step on its charger
@@ -52,10 +61,11 @@ struct SimParams {
     int stallWarnSteps = 40;         // warn if a robot makes no progress this long
     int showEvery = 0;               // print the map every N steps (0 = off)
     bool verbose = true;             // print task/charging events
+    std::vector<std::pair<int, int>> kills;  // (robot, step): robot breaks down at that step
     std::string csvPath = "output/trajectory.csv";
 };
 
-enum class RobotState { ToTask, ToCharger, Queued, Charging, Done };
+enum class RobotState { ToTask, ToCharger, Queued, Charging, Done, Dead };
 
 struct Robot {
     int id = 0;
@@ -78,12 +88,12 @@ struct Robot {
     int queuedSteps = 0;
     int stalls = 0;
     int finishTime = -1;
+    int deathTime = -1;              // step it died, -1 = alive
 
     // stall detection
-    int bestDist = 0;
+    double bestDist = 0.0;           // best path cost to the goal so far
     int lastProgress = 0;
     bool stallFlagged = false;
-    bool depletedFlagged = false;
 };
 
 class Simulator {
@@ -91,7 +101,7 @@ public:
     Simulator(const Grid& grid, DistanceTable& dist, MAPFPlanner& planner, SimParams params);
 
     void addRobot(int start, const std::vector<int>& tasks);
-    bool run();  // true if every robot finished its list and parked
+    bool run();  // true if every robot finished its list and parked (no deaths)
 
     void printMap(std::ostream& os) const;
     void printReport(std::ostream& os) const;
@@ -105,8 +115,10 @@ private:
         int charger = -1;
         int travel = 0;     // steps to drive there
         int wait = 0;       // expected steps waiting in its queue after arriving
+        double travelCost = 0.0;  // battery used by the drive there
         double cost = 0.0;  // battery used by travel + waiting
     };
+    double tripBattery(int to, int from) const;
     int chargeSteps(double battery) const;
     double waitBattery(int steps) const;
     int availableIn(int c, int self) const;
@@ -121,6 +133,9 @@ private:
     void goPark(Robot& r);
     void yieldIfCritical(Robot& r);
     void checkReturn(Robot& r);
+    void kill(Robot& r, const char* cause);
+    void adoptChargerUnderfoot();
+    void replanAfterDeath();
     void resetProgress(Robot& r);
     void checkProgress(Robot& r);
     bool allFinished() const;
@@ -140,5 +155,6 @@ private:
     std::vector<char> nearShelf_;         // cell -> a shelf is among its 8 surrounding cells
     std::ofstream csv_;
     int t_ = 0;
-    bool finished_ = false;
+    bool finished_ = false;          // every robot still alive finished its list
+    int deaths_ = 0;
 };

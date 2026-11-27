@@ -30,6 +30,7 @@ private:
     // Try to reserve a next cell for robot i; may push (recursively plan) the
     // robot standing there. Returns false if i had to stay put.
     bool plan(int i, const Config& cur, const std::vector<int>& goals);
+    bool crossesDecided(int i, int here, int v, const Config& cur) const;
 
     const Grid& grid_;
     DistanceTable& dist_;

@@ -2,7 +2,7 @@
 //
 //   ./warehouse_mapf [--robots 10] [--goals 8] [--seed 1] [--steps 3000]
 //                    [--width 32] [--height 20] [--map file.txt] [--goals-file goals.txt]
-//                    [--battery 150] [--show N] [--quiet]
+//                    [--battery 100] [--connect 8] [--kill ID@T ...] [--show N] [--quiet]
 //
 // Outputs:
 //   output/map.txt         the map used (edit it and pass back with --map)
@@ -34,6 +34,7 @@ struct Options {
     int height = 20;
     std::string mapPath;
     std::string goalsPath;
+    int connect = 8;  // 4 or 8-connected moves
     SimParams sim;
 };
 
@@ -41,7 +42,9 @@ void usage() {
     std::puts(
         "usage: warehouse_mapf [--robots N] [--goals K] [--seed S] [--steps T]\n"
         "                      [--width W] [--height H] [--map FILE] [--goals-file FILE]\n"
-        "                      [--battery B] [--show N] [--quiet]");
+        "                      [--battery B] [--connect 4|8] [--kill ID@T] [--show N] [--quiet]\n"
+        "  --kill ID@T   robot ID breaks down at step T (repeatable), to test the planner\n"
+        "                around a dead robot");
 }
 
 Options parseArgs(int argc, char** argv) {
@@ -61,6 +64,16 @@ Options parseArgs(int argc, char** argv) {
         else if (a == "--map") o.mapPath = val();
         else if (a == "--goals-file") o.goalsPath = val();
         else if (a == "--battery") o.sim.batteryCapacity = std::atof(val());
+        else if (a == "--connect") {
+            o.connect = std::atoi(val());
+            if (o.connect != 4 && o.connect != 8) { usage(); std::exit(1); }
+        }
+        else if (a == "--kill") {
+            const std::string v = val();
+            const auto at = v.find('@');
+            if (at == std::string::npos) { usage(); std::exit(1); }
+            o.sim.kills.push_back({std::atoi(v.substr(0, at).c_str()), std::atoi(v.substr(at + 1).c_str())});
+        }
         else if (a == "--show") o.sim.showEvery = std::atoi(val());
         else if (a == "--quiet") o.sim.verbose = false;
         else { usage(); std::exit(a == "--help" || a == "-h" ? 0 : 1); }
@@ -121,6 +134,10 @@ int main(int argc, char** argv) {
     std::vector<std::vector<int>> lists;
     try {
         grid = opt.mapPath.empty() ? makeWarehouse(opt.width, opt.height) : loadGrid(opt.mapPath);
+        if (opt.connect != grid.connectivity) {
+            grid.connectivity = opt.connect;
+            grid.finalize();
+        }
         if (!opt.goalsPath.empty()) {
             lists = loadGoalLists(grid, opt.goalsPath);
             opt.robots = static_cast<int>(lists.size());  // one robot per line
@@ -143,7 +160,7 @@ int main(int argc, char** argv) {
                 grid.width, grid.height, grid.chargers.size(), grid.pickups.size(),
                 opt.robots, opt.seed);
 
-    DistanceTable dist(grid);
+    DistanceTable dist(grid, opt.sim.diagMoveCost / opt.sim.moveCost);
     PIBT planner(grid, dist, opt.robots, opt.seed);
     Simulator sim(grid, dist, planner, opt.sim);
 
