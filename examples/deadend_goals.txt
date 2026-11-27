@@ -1,0 +1,5 @@
+# Dead-end corridor case: PIBT deadlocks here (use it to test LaCAM later).
+# robot 0: goal at the far end of the corridor
+11,2
+# robot 1: its charger is the corridor mouth; it parks there
+7,2
