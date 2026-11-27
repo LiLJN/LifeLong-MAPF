@@ -3,6 +3,8 @@
 //   ./warehouse_mapf [--robots 10] [--goals 8] [--seed 1] [--steps 3000]
 //                    [--width 32] [--height 20] [--map file.txt] [--goals-file goals.txt]
 //                    [--battery 100] [--connect 8] [--kill ID@T ...] [--show N] [--quiet]
+//                    [--planner pibt|lacam|cbs] [--lacam-nodes N]
+//                    [--cbs-window W] [--cbs-replan R] [--cbs-nodes N] [--cbs-time S]
 //
 // Outputs:
 //   output/map.txt         the map used (edit it and pass back with --map)
@@ -14,13 +16,16 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "cbs.h"
 #include "grid.h"
+#include "lacam.h"
 #include "pibt.h"
 #include "simulator.h"
 
@@ -35,6 +40,10 @@ struct Options {
     std::string mapPath;
     std::string goalsPath;
     int connect = 8;  // 4 or 8-connected moves
+    std::string planner = "pibt";
+    int lacamNodes = 1000;
+    bool swap = true;  // PIBT swap rule (PIBT and LaCAM)
+    CBSParams cbs;
     SimParams sim;
 };
 
@@ -43,8 +52,18 @@ void usage() {
         "usage: warehouse_mapf [--robots N] [--goals K] [--seed S] [--steps T]\n"
         "                      [--width W] [--height H] [--map FILE] [--goals-file FILE]\n"
         "                      [--battery B] [--connect 4|8] [--kill ID@T] [--show N] [--quiet]\n"
+        "                      [--planner pibt|lacam|cbs] [--lacam-nodes N] [--no-swap]\n"
+        "                      [--cbs-window W] [--cbs-replan R] [--cbs-nodes N] [--cbs-time S]\n"
         "  --kill ID@T   robot ID breaks down at step T (repeatable), to test the planner\n"
-        "                around a dead robot");
+        "                around a dead robot\n"
+        "  --planner     pibt (default), lacam (search on top of PIBT; gets out of dead ends),\n"
+        "                or cbs (windowed CBS, battery-aware A*, prioritized fallback)\n"
+        "  --lacam-nodes node limit per LaCAM search (default 1000)\n"
+        "  --no-swap     turn off the PIBT swap rule (PIBT and LaCAM), for comparison\n"
+        "  --cbs-window  steps in which CBS resolves conflicts (default 10)\n"
+        "  --cbs-replan  CBS replans at least every this many steps (default 5)\n"
+        "  --cbs-nodes   CBS high-level node limit per replan (default 400)\n"
+        "  --cbs-time    CBS time limit per replan in seconds (default 2)");
 }
 
 Options parseArgs(int argc, char** argv) {
@@ -74,6 +93,16 @@ Options parseArgs(int argc, char** argv) {
             if (at == std::string::npos) { usage(); std::exit(1); }
             o.sim.kills.push_back({std::atoi(v.substr(0, at).c_str()), std::atoi(v.substr(at + 1).c_str())});
         }
+        else if (a == "--planner") {
+            o.planner = val();
+            if (o.planner != "pibt" && o.planner != "lacam" && o.planner != "cbs") { usage(); std::exit(1); }
+        }
+        else if (a == "--lacam-nodes") o.lacamNodes = std::atoi(val());
+        else if (a == "--no-swap") o.swap = false;
+        else if (a == "--cbs-window") o.cbs.window = std::atoi(val());
+        else if (a == "--cbs-replan") o.cbs.replanEvery = std::atoi(val());
+        else if (a == "--cbs-nodes") o.cbs.maxNodes = std::atoi(val());
+        else if (a == "--cbs-time") o.cbs.timeLimit = std::atof(val());
         else if (a == "--show") o.sim.showEvery = std::atoi(val());
         else if (a == "--quiet") o.sim.verbose = false;
         else { usage(); std::exit(a == "--help" || a == "-h" ? 0 : 1); }
@@ -161,8 +190,15 @@ int main(int argc, char** argv) {
                 opt.robots, opt.seed);
 
     DistanceTable dist(grid, opt.sim.diagMoveCost / opt.sim.moveCost);
-    PIBT planner(grid, dist, opt.robots, opt.seed);
-    Simulator sim(grid, dist, planner, opt.sim);
+    std::unique_ptr<MAPFPlanner> planner;
+    if (opt.planner == "lacam") {
+        planner = std::make_unique<LaCAM>(grid, dist, opt.robots, opt.seed, opt.lacamNodes, opt.swap);
+    } else if (opt.planner == "cbs") {
+        opt.cbs.waitCost = opt.sim.waitCost / opt.sim.waitStepsPerCost / opt.sim.moveCost;
+        planner = std::make_unique<CBS>(grid, dist, opt.robots, opt.seed, opt.cbs);
+    }
+    else planner = std::make_unique<PIBT>(grid, dist, opt.robots, opt.seed, opt.swap);
+    Simulator sim(grid, dist, *planner, opt.sim);
 
     if (lists.empty()) lists = makeGoalLists(grid, opt.robots, opt.goalsPerRobot, opt.seed);
     for (int i = 0; i < opt.robots; ++i) {
@@ -181,6 +217,7 @@ int main(int argc, char** argv) {
     const bool ok = sim.run();
     sim.printMap(std::cout);
     sim.printReport(std::cout);
+    if (!planner->stats().empty()) std::printf("%s\n", planner->stats().c_str());
     std::printf("\ntrajectory written to %s\n", opt.sim.csvPath.c_str());
     return ok ? 0 : 2;
 }

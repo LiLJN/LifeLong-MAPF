@@ -268,6 +268,16 @@ void Simulator::yieldIfCritical(Robot& r) {
 void Simulator::assignNext(Robot& r) {
     while (!r.tasks.empty()) {
         const int task = r.tasks.front();
+        // Turned back from this task to charge too often: the estimate says it is
+        // in range, but in practice the battery never lasts. Skip it.
+        if (r.taskAborts >= p_.maxTaskAborts) {
+            std::printf("[t=%4d] robot %d: turned back from task %s %d times, skipped\n",
+                        t_, r.id, xy(task).c_str(), r.taskAborts);
+            r.tasks.pop_front();
+            ++r.tasksSkipped;
+            r.taskAborts = 0;
+            continue;
+        }
         const int toTask = dist_.get(task, r.pos);
         const ChargeOption after = toTask >= DistanceTable::kInf ? ChargeOption{}
                                                                  : cheapestCharger(r, task, toTask);
@@ -344,6 +354,7 @@ void Simulator::assignNext(Robot& r) {
 void Simulator::checkReturn(Robot& r) {
     const ChargeOption o = cheapestCharger(r, r.pos, 0);
     if (o.charger == -1 || r.battery >= o.cost + p_.returnReserve) return;
+    ++r.taskAborts;
     r.state = RobotState::ToCharger;
     joinQueue(r, o.charger);
     if (p_.verbose)
@@ -395,6 +406,7 @@ void Simulator::updateGoals() {
                 if (r.pos == r.goal) {
                     r.tasks.pop_front();
                     ++r.tasksDone;
+                    r.taskAborts = 0;
                     if (p_.verbose)
                         std::printf("[t=%4d] robot %d: reached goal %d/%d at %s (battery %.0f)\n",
                                     t_, r.id, r.tasksDone, r.totalTasks, xy(r.pos).c_str(), r.battery);
@@ -594,6 +606,9 @@ bool Simulator::run() {
             else urgent[i] = 0;
         }
 
+        std::vector<double> battery(robots_.size());
+        for (size_t i = 0; i < robots_.size(); ++i) battery[i] = robots_[i].battery / p_.moveCost;
+        planner_.setBatteries(battery);
         const Config next = planner_.step(cur, goals, urgent);
 
         std::string why;

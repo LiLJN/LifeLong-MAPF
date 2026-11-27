@@ -187,10 +187,14 @@ public:
         return it->second[from];
     }
 
-    double cost(int goal, int from) {
+    double cost(int goal, int from) { return costTable(goal)[from]; }
+
+    // The whole cost-to-go table for one goal (cell -> cost). The reference
+    // stays valid until block() is called.
+    const std::vector<double>& costTable(int goal) {
         auto it = costCache_.find(goal);
         if (it == costCache_.end()) it = costCache_.emplace(goal, dijkstra(goal)).first;
-        return it->second[from];
+        return it->second;
     }
 
     // Cost of one move a -> b (a neighbor): 1 straight, diagCost diagonal.

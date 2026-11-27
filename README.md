@@ -6,11 +6,15 @@ A small C++17 simulation for exploring multi-robot path planning. It sets up:
 - 10 robots by default. Each robot starts on its own charger and has its own ordered list of goal points (aisle cells next to shelves).
 - Battery, in percent: a straight move costs 1% and a diagonal move 1.5%. Each robot counts the steps it waits, and every 4 waited steps cost 1%; steps spent on a charging station don't count. Charging adds 4% per step.
 - Chargers are shared, with a queue per charger. Robots have no fixed charger. Before starting a goal, a robot checks its battery covers the goal and then the cheapest charge after it (moves plus expected waiting in a queue). If not, it queues at the charger where it can start charging soonest. Queued robots wait on a free cell near the bay, and the next robot moves in as soon as the previous one leaves. A queued robot switches chargers if another would free up clearly sooner, and a robot about to run out takes the turn of a robot ahead of it that has battery to spare.
+- A task the estimate says is in range but the robot keeps turning back from (3 times, `maxTaskAborts`) is skipped, so a robot doesn't shuttle between a charger and a borderline task forever.
 - Because other robots can push it off its path, a robot also checks every step that it can still afford the cheapest charger. If not, it pauses its task and goes to charge. When its list is done, it charges if it is below 50%, then parks on a free charger or on an open cell away from the aisles.
 - A robot whose battery reaches 0% dies, unless it has just arrived on its own charger. It stops for good and becomes an obstacle, and its remaining goals are lost. The fleet knows where it died: paths are re-planned around that cell, its charger goes to the next robot in the queue, and robots whose task, charger or waiting cell is now blocked or cut off choose again. `--kill ID@T` makes a robot break down on purpose, to test this. The report shows how many robots died, whether the survivors finished, and how many goals were lost.
 - Two robots standing on each other's chargers swap them, and a robot heading to charge that is standing on a free charger takes it. This keeps a charging bay that is partly blocked by dead robots usable.
 - Robots that need to charge get a higher planner priority than robots doing tasks. Robots moving into or out of a charging bay get a higher priority still, so they can get past robots charging there. A robot charging on an almost empty battery is never pushed.
-- A PIBT planner, behind a `MAPFPlanner` interface so you can swap in LaCAM, prioritized A*, or CBS later.
+- Three planners behind a `MAPFPlanner` interface, chosen with `--planner`:
+  - `pibt` (default): PIBT, one greedy step at a time, with the swap rule from Okumura's "Engineering LaCAM*" (2024): when two robots meet head-on in a corridor or dead end (or one is parked on its goal in the way), the outer one backs out and pulls the other along until they reach a cell where they can trade places. Without it (`--no-swap`), PIBT can wait forever in a dead end. The rule is adapted to only fire for head-on or parked robots; the paper's version also fired for robots heading the same way, which made them bob back and forth in aisles.
+  - `lacam`: LaCAM, a search over whole configurations that uses PIBT (with the swap rule) to generate each next configuration. It acts like PIBT until PIBT gets stuck, then tries the moves PIBT would never pick, so it gets robots out of dead ends. Each step it plans to the current goals and follows that plan until a goal changes. If a search hits `--lacam-nodes` without reaching every goal, it takes a step toward the best configuration it found.
+  - `cbs`: windowed Conflict-Based Search, ported from the team's `cbs.py`. The low level is a space-time A* whose path cost is battery (straight 1, diagonal 1.5, wait 0.25) and which prunes paths the battery can't cover. The high level resolves vertex conflicts and same-midpoint moves (swaps, crossing diagonals) inside a `--cbs-window`-step window. It replans every `--cbs-replan` steps or when a goal changes, and falls back to prioritized planning if CBS hits its node or time limit. A safety layer makes a robot wait if a move would still collide. Because only the window is checked, CBS is short-sighted: if waiting through the window is cheaper than backing out, it waits. With the default 10-step window, a robot in the dead-end example waits until it runs low on battery; with `--cbs-window 30` CBS solves it in 22 steps.
 - An independent safety check every step: no robot jumps or enters a shelf, no two robots share a cell, no two robots swap, and no two diagonal moves cross inside the same 2x2 square. Also a stall detector that flags possible deadlocks.
 
 ## Build and run
@@ -35,6 +39,12 @@ Without CMake: `g++ -std=c++17 -O2 -Iinclude src/*.cpp -o warehouse_mapf`
 | `--battery B` | battery capacity (a straight move costs 1, a diagonal 1.5) | 100 |
 | `--connect 4\|8` | 4-connected or 8-connected moves | 8 |
 | `--kill ID@T` | robot ID breaks down at step T (repeatable), to test planning around a dead robot | none |
+| `--planner P` | `pibt`, `lacam` or `cbs` | pibt |
+| `--lacam-nodes N` | node limit per LaCAM search (higher = tries harder, slower) | 1000 |
+| `--no-swap` | turn off the PIBT swap rule (in `pibt` and `lacam`), for comparison | swap on |
+| `--cbs-window W` | steps in which CBS resolves conflicts | 10 |
+| `--cbs-replan R` | CBS replans at least every R steps | 5 |
+| `--cbs-nodes N` / `--cbs-time S` | CBS node and time limit per replan, then prioritized fallback | 400 / 2 |
 | `--steps T` | step limit | 3000 |
 | `--show N` | print the map every N steps | off |
 | `--seed S` | random seed (goal lists and PIBT tie-breaks) | 1 |
@@ -48,22 +58,44 @@ Coordinates are 0-indexed: `x` is the column, `y` is the row, and (0,0) is the t
 - `output/trajectory.csv`: one row per robot per step: `t,robot,x,y,goal_x,goal_y,state,battery,tasks_done`.
 - Console: events (goal reached, charging), a final map, and a per-robot report.
 
+## Visualize
+
+`visualization/visualize.py` shows a run as a dashboard (same look as the team's CBS visualizer): the map with each robot's battery ring, goal tile, fading trail and shortest route to its goal, plus battery bars, live counts and a "What just happened" feed. Install once with `pip3 install -r visualization/requirements.txt`.
+
+```bash
+python3 visualization/visualize.py                          # last run, in a window (space, arrows)
+python3 visualization/visualize.py --start 30 --end 60      # only part of the run
+python3 visualization/visualize.py --robots 7 9 --fps 2     # only some robots, slower
+python3 visualization/visualize.py --save run.mp4           # video (.mp4 needs ffmpeg; or .gif)
+python3 visualization/visualize.py --still 40 --save t40.png
+python3 visualization/visualize.py --static --save paths.png
+python3 visualization/visualize.py --map output/x/map.txt --traj output/x/trajectory.csv
+```
+
 ## Code layout
 
 ```
 include/grid.h          Grid, warehouse generator, text map loader, BFS distance table
 include/mapf_planner.h  planner interface: step(current, goals, urgent) -> next
+include/pibt_swap.h     PIBT swap rule (used by PIBT and LaCAM)
 include/pibt.h          PIBT planner
 src/pibt.cpp
+include/lacam.h         LaCAM planner (search on top of PIBT)
+src/lacam.cpp
+include/cbs.h           windowed CBS planner with prioritized fallback
+src/cbs.cpp
 include/simulator.h     robots, goal lists, battery, charging, safety check, logging
 src/simulator.cpp
 src/main.cpp            options, goal lists, wiring
-examples/               a hand-written goal file, and the dead-end deadlock case
+examples/               a hand-written goal file, the dead-end deadlock case, and
+                        scattered_map.txt (30x30 scattered obstacles, 2x2 charger bay
+                        in each corner, a 1-wide dead-end passage at x=20, y=12-14)
 ```
 
 ## Things to try
 
-1. **Watch PIBT fail.** Run `./build/warehouse_mapf --map examples/deadend_map.txt --goals-file examples/deadend_goals.txt --steps 150`. You'll get the stall warnings from the dead-end corridor case.
-2. **Add a second planner.** Subclass `MAPFPlanner` (for example `class LaCAM : public MAPFPlanner`), then swap it in at `main.cpp`, where `PIBT planner(...)` is built.
-3. **Smarter task assignment.** Right now goal lists are fixed per robot. Try a shared task queue where the nearest idle robot takes the next task.
-4. **Change the map.** Make wider aisles, one-way aisles, or dead-end shelving, and compare throughput (`goals reached / makespan`).
+1. **Dead end: PIBT vs LaCAM.** Run `./build/warehouse_mapf --map examples/deadend_map.txt --goals-file examples/deadend_goals.txt`, then again with `--planner lacam`. Both get both robots to their goals; add `--no-swap` to see plain PIBT loop in the corridor.
+2. **Compare planners on the scattered map.** `./build/warehouse_mapf --map examples/scattered_map.txt --robots 16 --goals 12 --planner cbs` (or `pibt`, `lacam`). Use `--battery 100` or more: with 60, tasks far from every charger are skipped.
+3. **Add another planner.** Subclass `MAPFPlanner` (as `PIBT` and `LaCAM` do) and add it to the `--planner` choice in `main.cpp`.
+4. **Smarter task assignment.** Right now goal lists are fixed per robot. Try a shared task queue where the nearest idle robot takes the next task.
+5. **Change the map.** Make wider aisles, one-way aisles, or dead-end shelving, and compare throughput (`goals reached / makespan`).

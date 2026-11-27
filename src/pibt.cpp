@@ -1,12 +1,15 @@
 #include "pibt.h"
 
+#include "pibt_swap.h"
+
 #include <algorithm>
 #include <numeric>
 
-PIBT::PIBT(const Grid& grid, DistanceTable& dist, int numRobots, unsigned seed)
+PIBT::PIBT(const Grid& grid, DistanceTable& dist, int numRobots, unsigned seed, bool swap)
     : grid_(grid),
       dist_(dist),
       rng_(seed),
+      swap_(swap),
       tieBreak_(numRobots),
       priority_(numRobots),
       lastGoal_(numRobots, -1),
@@ -75,6 +78,15 @@ bool PIBT::plan(int i, const Config& cur, const std::vector<int>& goals) {
         return oa < ob;
     });
 
+    // Swap rule: if i and another robot must trade places in a corridor, i
+    // backs off (tries its moves worst first) and pulls that robot after it.
+    int swapAgent = -1;
+    if (swap_) {
+        auto costOf = [&](int a, int v) { return dist_.cost(goals[a], v); };
+        swapAgent = pibt_swap::findSwapAgent(grid_, occNow_, goals, costOf, cur, next_, i, here, cands[0]);
+        if (swapAgent != -1) std::reverse(cands.begin(), cands.end());
+    }
+
     for (int v : cands) {
         if (occNext_[v] != -1) continue;           // already reserved for next step
         const int j = occNow_[v];                  // robot currently on v, if any
@@ -87,6 +99,12 @@ bool PIBT::plan(int i, const Config& cur, const std::vector<int>& goals) {
         // Priority inheritance: j is in the way and hasn't decided yet, so j must
         // move now, using i's priority. If j can't, j keeps v and i backtracks.
         if (j != -1 && j != i && next_[j] == -1 && !plan(j, cur, goals)) continue;
+        // Pull the swap partner into the cell i just left.
+        if (swapAgent != -1 && next_[swapAgent] == -1 && occNext_[here] == -1 &&
+            !crossesDecided(swapAgent, cur[swapAgent], here, cur)) {
+            next_[swapAgent] = here;
+            occNext_[here] = swapAgent;
+        }
         return true;
     }
 

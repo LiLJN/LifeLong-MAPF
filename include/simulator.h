@@ -58,6 +58,7 @@ struct SimParams {
     double yieldGap = 20.0;          //   battery is at least yieldAbove and yieldGap more than the critical one's
     int waitClearance = 2;           // queued robots wait at least this far from any charger
     int parkClearance = 3;           // finished robots park at least this far from any charger
+    int maxTaskAborts = 3;           // skip a task after turning back to charge from it this many times
     int stallWarnSteps = 40;         // warn if a robot makes no progress this long
     int showEvery = 0;               // print the map every N steps (0 = off)
     bool verbose = true;             // print task/charging events
@@ -79,6 +80,7 @@ struct Robot {
     RobotState state = RobotState::ToTask;
     double battery = 0.0;
     int waitSteps = 0;               // waited steps not yet charged to the battery
+    int taskAborts = 0;              // times it turned back to charge from its current task
 
     // stats
     int tasksDone = 0;

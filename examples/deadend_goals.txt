@@ -1,4 +1,4 @@
-# Dead-end corridor case: PIBT deadlocks here (use it to test LaCAM later).
+# Dead-end corridor case: PIBT deadlocks here; LaCAM (--planner lacam) solves it.
 # robot 0: goal at the far end of the corridor
 11,2
 # robot 1: its charger is the corridor mouth; it parks there

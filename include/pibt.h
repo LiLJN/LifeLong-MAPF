@@ -2,6 +2,8 @@
 // PIBT: Priority Inheritance with Backtracking (Okumura et al., 2019/2022),
 // lifelong version: a robot's priority resets whenever it gets a new goal.
 // Robots with a higher urgency level (they need to charge) are always planned first.
+// With the swap rule (pibt_swap.h, on by default), two robots meeting head-on
+// in a corridor or dead end back out and trade places instead of waiting forever.
 
 #include <random>
 #include <string>
@@ -12,7 +14,7 @@
 
 class PIBT : public MAPFPlanner {
 public:
-    PIBT(const Grid& grid, DistanceTable& dist, int numRobots, unsigned seed);
+    PIBT(const Grid& grid, DistanceTable& dist, int numRobots, unsigned seed, bool swap = true);
 
     std::string name() const override { return "PIBT"; }
     Config step(const Config& current, const std::vector<int>& goals,
@@ -35,6 +37,7 @@ private:
     const Grid& grid_;
     DistanceTable& dist_;
     std::mt19937 rng_;
+    bool swap_;  // swap rule (pibt_swap.h): robots meeting head-on in a corridor trade places
 
     std::vector<double> tieBreak_;  // in [0,1): breaks ties between equal priorities
     std::vector<double> priority_;

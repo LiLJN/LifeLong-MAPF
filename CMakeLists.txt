@@ -10,6 +10,8 @@ endif()
 add_executable(warehouse_mapf
   src/main.cpp
   src/pibt.cpp
+  src/lacam.cpp
+  src/cbs.cpp
   src/simulator.cpp
 )
 target_include_directories(warehouse_mapf PRIVATE include)

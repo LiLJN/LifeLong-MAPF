@@ -1,6 +1,6 @@
 #pragma once
 // Common interface so the simulator can run any multi-robot planner.
-// PIBT implements it now; a LaCAM, prioritized-A* or CBS planner can be dropped in later.
+// Implemented by PIBT (pibt.h), LaCAM (lacam.h) and CBS (cbs.h); pick one with --planner.
 
 #include <string>
 #include <vector>
@@ -13,6 +13,10 @@ public:
 
     virtual ~MAPFPlanner() = default;
     virtual std::string name() const = 0;
+    virtual std::string stats() const { return ""; }  // printed after the run
+    // Called before every step() with each robot's battery (percent). Planners
+    // that bound paths by battery (CBS) use it; the others ignore it.
+    virtual void setBatteries(const std::vector<double>& battery) { (void)battery; }
 
     // Given every robot's current cell and current goal, return every robot's
     // cell one timestep later. urgent[i] is robot i's urgency level: 0 = normal,
