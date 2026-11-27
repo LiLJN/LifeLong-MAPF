@@ -58,6 +58,31 @@ Coordinates are 0-indexed: `x` is the column, `y` is the row, and (0,0) is the t
 - `output/trajectory.csv`: one row per robot per step: `t,robot,x,y,goal_x,goal_y,state,battery,tasks_done`.
 - Console: events (goal reached, charging), a final map, and a per-robot report.
 
+## Run one planner on one map
+
+`scripts/run_planner.sh <pibt|lacam|cbs> <map file or "warehouse"> [simulator options]` builds if needed, runs, and keeps the result in `output/<map>_<algorithm>/` (`map.txt`, `trajectory.csv`, `log.txt`, `command.txt`). A goal file named like the map (`deadend_map.txt` → `deadend_goals.txt`) is used automatically. `--name NAME` picks the folder name, `--view` opens the visualizer afterwards.
+
+```bash
+scripts/run_planner.sh lacam examples/scattered_map.txt --robots 16 --goals 12 --seed 1
+scripts/run_planner.sh pibt examples/deadend_map.txt --no-swap --name deadend_plain_pibt --view
+```
+
+The simulator itself takes `--out DIR` to write somewhere other than `output/`.
+
+`scripts/visualize.sh [RUN] [options]` opens a run in the visualizer: `RUN` is a folder name under `output/` (or a path; nothing = the latest run). `--list` lists the runs; `--video`, `--gif`, `--png T` and `--paths` save into the run's folder instead of opening a window; other options (`--start`, `--end`, `--robots`, `--fps`, `--paused`) go to the visualizer.
+
+```bash
+scripts/visualize.sh scattered_lacam --robots 7 9 --start 30 --end 60
+scripts/visualize.sh deadend_lacam --video
+```
+
+`scripts/run_and_view.sh` does both: it runs the planner, then opens the result. Options before `--` go to the run, options after it to the visualizer:
+
+```bash
+scripts/run_and_view.sh lacam examples/deadend_map.txt
+scripts/run_and_view.sh lacam examples/scattered_map.txt --robots 16 --goals 12 -- --robots 7 9 --start 30 --end 60
+```
+
 ## Visualize
 
 `visualization/visualize.py` shows a run as a dashboard (same look as the team's CBS visualizer): the map with each robot's battery ring, goal tile, fading trail and shortest route to its goal, plus battery bars, live counts and a "What just happened" feed. Install once with `pip3 install -r visualization/requirements.txt`.
