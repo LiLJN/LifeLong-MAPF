@@ -5,7 +5,7 @@ fleet sizes and planners.
 Every run uses --spawn random --lifelong: robots start on random free cells and
 get endless random tasks. For a given seed, every planner gets the same start
 cells and the same task stream per robot, so the planners face the same
-instance. The number of chargers stays what the map has (16 on the example maps),
+instance. The number of chargers stays what the map has (16 on scattered_map),
 so with more robots than chargers, robots queue to charge.
 
 Per (robots, planner) it reports the mean over seeds (± standard deviation) of:
@@ -25,6 +25,8 @@ goals.png / planning_time.png (the two curves against fleet size).
     python3 scripts/lifelong_benchmark.py --keep                           # keep trajectories, to visualize runs
     python3 scripts/lifelong_benchmark.py --random-battery --tag random_battery
     python3 scripts/lifelong_benchmark.py --extra="--battery 60" --tag battery60
+    python3 scripts/lifelong_benchmark.py --map "examples/big_warehouse_r{robots}.txt" --robots 100 200 300
+                     # {robots} in --map: a different map per fleet size (make_big_warehouse.py --robots ...)
 
 Runs go in parallel (--workers, default 4). Planning times are wall-clock, so
 keep --workers at or below the number of performance cores for fair timing.
@@ -64,7 +66,7 @@ def planner_args(name):
 
 def run_one(job):
     args, planner, robots, seed, out_dir = job
-    cmd = [BIN, "--map", args.map, "--robots", str(robots), "--spawn", "random", "--lifelong",
+    cmd = [BIN, "--map", args.map.replace("{robots}", str(robots)), "--robots", str(robots), "--spawn", "random", "--lifelong",
            "--steps", str(args.steps), "--seed", str(seed), "--quiet", "--out", out_dir] \
         + planner_args(planner) + shlex.split(args.extra)
     t0 = time.perf_counter()
@@ -125,14 +127,14 @@ def plots(rows, args, base):
                     xs.append(n), ms.append(m), sds.append(sd)
             ax.errorbar(xs, ms, yerr=sds, marker="o", capsize=3, lw=2,
                         color=colors.get(planner), label=LABEL.get(planner, planner))
-        ax.set_xlabel("robots (16 chargers)")
+        ax.set_xlabel(f"robots ({args.chargers})")
         ax.set_ylabel(ylabel)
         if logy:
             ax.set_yscale("log")
         ax.set_xticks(args.robots)
         ax.grid(alpha=0.3)
         ax.legend(frameon=False)
-        ax.set_title(f"{os.path.basename(args.map)}, mean ± sd over seeds {args.seeds}", fontsize=10)
+        ax.set_title(f"{os.path.basename(args.map).replace('{robots}', 'N')}, mean ± sd over seeds {args.seeds}", fontsize=10)
         fig.tight_layout()
         fig.savefig(os.path.join(base, fname))
         plt.close(fig)
@@ -159,10 +161,19 @@ def main():
         args.extra = (args.extra + " --random-battery").strip()
     if not os.path.exists(BIN):
         sys.exit("build first: cmake -S . -B build && cmake --build build")
+    counts = {}
+    for n in args.robots:
+        path = args.map.replace("{robots}", str(n))
+        if not os.path.exists(path):
+            sys.exit(f"no map {path}")
+        with open(path) as f:
+            counts[n] = f.read().count("C")
+    args.chargers = (f"{counts[args.robots[0]]} chargers" if len(set(counts.values())) == 1
+                     else "chargers: " + ", ".join(str(counts[n]) for n in args.robots))
     for pl in args.planners:
         planner_args(pl)
 
-    stem = os.path.basename(args.map).replace(".txt", "").replace("_map", "")
+    stem = os.path.basename(args.map).replace(".txt", "").replace("_map", "").replace("_r{robots}", "_perN")
     base = os.path.join(ROOT, "output", f"lifelong_{stem}" + (f"_{args.tag}" if args.tag else ""))
     os.makedirs(base, exist_ok=True)
     seeds = parse_seeds(args.seeds)
@@ -187,7 +198,7 @@ def main():
         w.writeheader()
         w.writerows(rows)
 
-    lines = [f"# Lifelong benchmark: {os.path.basename(args.map)}, {args.steps} steps, endless random tasks",
+    lines = [f"# Lifelong benchmark: {os.path.basename(args.map).replace('{robots}', 'N')} ({args.chargers}), {args.steps} steps, endless random tasks",
              "", f"Random spawn (same cells and task streams for every planner per seed), seeds {args.seeds}"
              + (f", {args.extra}" if args.extra else "") + ". Mean ± sd over seeds.", "",
              "| robots | planner | goals completed | per robot | deaths | stalls | planning / run (s) "

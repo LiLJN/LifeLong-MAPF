@@ -47,6 +47,8 @@ Without CMake: `g++ -std=c++17 -O2 -Iinclude src/*.cpp -o warehouse_mapf`
 | `--cbs-nodes N` / `--cbs-time S` | CBS node and time limit per replan, then prioritized fallback | 400 / 2 |
 | `--spawn S` | `chargers` (robot i starts on charger i, at most one robot per charger) or `random` (distinct random free cells, any number of robots, same cells for every planner with the same seed) | chargers |
 | `--random-battery` | each robot starts with a random battery, uniform between (cheapest route to its nearest charger + the 10% return reserve) and full; same levels for every planner with the same seed | full |
+| `--charge-rate R` | battery gained per step on a charger | 4 |
+| `--no-battery` | moving and waiting use no battery, so nobody charges or dies (pure lifelong MAPF, for measuring planning speed alone) | off |
 | `--lifelong` | endless random tasks instead of fixed goal lists; runs exactly `--steps` steps and reports goals completed (same task stream per robot for every planner) | off |
 | `--steps T` | step limit | 3000 |
 | `--show N` | print the map every N steps | off |
@@ -94,7 +96,9 @@ scripts/run_and_view.sh lacam examples/scattered_map.txt --robots 16 --goals 12 
 ```bash
 python3 scripts/lifelong_benchmark.py --seeds 1-10
 python3 scripts/lifelong_benchmark.py --random-battery --tag random_battery   # -> output/lifelong_scattered_random_battery/
+python3 scripts/lifelong_benchmark.py --map examples/big_warehouse.txt --robots 100 200 300 400 500 --extra="--no-battery" --tag speed_nobattery
 python3 scripts/lifelong_benchmark.py --map examples/big_warehouse.txt --robots 25 50 100 150 --seeds 1-3   # stress test
+python3 scripts/lifelong_benchmark.py --map "examples/big_warehouse_r{robots}.txt" --robots 100 200 300 400 500   # 1 charger per 6 robots
 python3 scripts/lifelong_benchmark.py --map examples/structured_warehouse.txt --planners pibt pibt-noswap lacam cbs
 ```
 
@@ -127,9 +131,12 @@ src/cbs.cpp
 include/simulator.h     robots, goal lists, battery, charging, safety check, logging
 src/simulator.cpp
 src/main.cpp            options, goal lists, wiring
-examples/big_warehouse.txt  64x48 stress-test map, 32 chargers (made by scripts/make_big_warehouse.py):
+examples/big_warehouse.txt  64x48 stress-test map (made by scripts/make_big_warehouse.py):
                         dense shelving, dead-end pick aisles, a pallet yard and an open area,
-                        joined through narrow doors
+                        joined through narrow doors; chargers edited by hand (24)
+examples/big_warehouse_r<N>.txt  the same layout with ceil(N/6) single-cell chargers scattered
+                        at random along the outer wall, none touching
+                        (scripts/make_big_warehouse.py --robots 100 200 300 400 500)
 examples/               a hand-written goal file, the dead-end deadlock case, and
                         scattered_map.txt (30x30 scattered obstacles, 2x2 charger bay
                         in each corner, a 1-wide dead-end passage at x=20, y=12-14)

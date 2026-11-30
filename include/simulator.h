@@ -47,6 +47,7 @@ struct SimParams {
     double diagMoveCost = 1.5;       // battery used per diagonal move
     int waitStepsPerCost = 4;        // this many waited steps...
     double waitCost = 1.0;           // ...cost this much battery
+    bool drain = true;               // false (--no-battery): moving and waiting use no battery
     double chargeRate = 4.0;         // battery gained per step on its charger
     double batteryMargin = 10.0;     // safety reserve kept when accepting a task
     double returnReserve = 10.0;     // pause a task when battery < cheapest charge trip + this

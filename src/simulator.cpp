@@ -648,13 +648,13 @@ bool Simulator::run() {
             r.pos = next[i];
             if (moved) {
                 ++r.moves;
-                r.battery -= grid_.isDiagonal(prev, r.pos) ? p_.diagMoveCost : p_.moveCost;
+                if (p_.drain) r.battery -= grid_.isDiagonal(prev, r.pos) ? p_.diagMoveCost : p_.moveCost;
             } else if (grid_.cells[r.pos] != Cell::Charger && r.state != RobotState::Done) {
                 // Waiting off a charging station: every waitStepsPerCost steps cost waitCost.
                 // (A finished robot sitting still is switched off and uses nothing.)
                 if (++r.waitSteps >= p_.waitStepsPerCost) {
                     r.waitSteps = 0;
-                    r.battery -= p_.waitCost;
+                    if (p_.drain) r.battery -= p_.waitCost;
                 }
             }
             // Out of battery: dead, unless it is on its own charger, either just

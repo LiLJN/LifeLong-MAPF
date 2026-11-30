@@ -57,7 +57,7 @@ void usage() {
     std::puts(
         "usage: warehouse_mapf [--robots N] [--goals K] [--seed S] [--steps T]\n"
         "                      [--width W] [--height H] [--map FILE] [--goals-file FILE]\n"
-        "                      [--battery B] [--connect 4|8] [--kill ID@T] [--show N] [--quiet]\n"
+        "                      [--battery B] [--charge-rate R] [--no-battery] [--connect 4|8] [--kill ID@T] [--show N] [--quiet]\n"
         "                      [--planner pibt|lacam|cbs] [--lacam-nodes N] [--no-swap] [--out DIR]\n"
         "                      [--spawn chargers|random] [--lifelong] [--random-battery]\n"
         "                      [--cbs-window W] [--cbs-replan R] [--cbs-nodes N] [--cbs-time S]\n"
@@ -71,6 +71,9 @@ void usage() {
         "  --spawn S     chargers (default: robot i starts on charger i, so at most one robot\n"
         "                per charger) or random (distinct random free cells, any number of robots;\n"
         "                the same cells for every planner with the same --seed)\n"
+        "  --charge-rate R  battery gained per step on a charger (default 4)\n"
+        "  --no-battery  moving and waiting use no battery: nobody charges or dies\n"
+        "                (pure MAPF, e.g. to measure planning speed alone)\n"
         "  --random-battery  each robot starts with a random battery, uniform between (cost of\n"
         "                its cheapest route to the nearest charger + returnReserve) and full;\n"
         "                the same levels for every planner with the same --seed\n"
@@ -99,6 +102,8 @@ Options parseArgs(int argc, char** argv) {
         else if (a == "--map") o.mapPath = val();
         else if (a == "--goals-file") o.goalsPath = val();
         else if (a == "--battery") o.sim.batteryCapacity = std::atof(val());
+        else if (a == "--charge-rate") o.sim.chargeRate = std::atof(val());
+        else if (a == "--no-battery") { o.sim.drain = false; o.sim.batteryCapacity = 1e6; }
         else if (a == "--connect") {
             o.connect = std::atoi(val());
             if (o.connect != 4 && o.connect != 8) { usage(); std::exit(1); }
