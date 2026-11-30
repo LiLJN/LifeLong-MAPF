@@ -26,6 +26,7 @@
 
 #include <deque>
 #include <fstream>
+#include <random>
 #include <utility>
 #include <ostream>
 #include <string>
@@ -63,6 +64,12 @@ struct SimParams {
     int showEvery = 0;               // print the map every N steps (0 = off)
     bool verbose = true;             // print task/charging events
     std::vector<std::pair<int, int>> kills;  // (robot, step): robot breaks down at that step
+    // Lifelong mode: no fixed goal lists. Whenever a robot needs a task it gets a
+    // new random pickup cell, drawn from its own random stream (seeded by
+    // taskSeed and the robot id), so every planner sees the same task sequence
+    // per robot. The run lasts exactly maxSteps steps.
+    bool lifelong = false;
+    unsigned taskSeed = 1;
     std::string csvPath = "output/trajectory.csv";
 };
 
@@ -102,7 +109,8 @@ class Simulator {
 public:
     Simulator(const Grid& grid, DistanceTable& dist, MAPFPlanner& planner, SimParams params);
 
-    void addRobot(int start, const std::vector<int>& tasks);
+    // battery < 0 = start full.
+    void addRobot(int start, const std::vector<int>& tasks, double battery = -1.0);
     bool run();  // true if every robot finished its list and parked (no deaths)
 
     void printMap(std::ostream& os) const;
@@ -135,6 +143,7 @@ private:
     void goPark(Robot& r);
     void yieldIfCritical(Robot& r);
     void checkReturn(Robot& r);
+    void refillTasks(Robot& r);
     void kill(Robot& r, const char* cause);
     void adoptChargerUnderfoot();
     void replanAfterDeath();
@@ -159,4 +168,9 @@ private:
     int t_ = 0;
     bool finished_ = false;          // every robot still alive finished its list
     int deaths_ = 0;
+    std::vector<std::mt19937> taskRng_;   // lifelong mode: one task stream per robot
+    // Wall-clock time spent inside planner_.step() (planning only, not simulation).
+    double planSeconds_ = 0.0;
+    double planMaxSeconds_ = 0.0;
+    long planCalls_ = 0;
 };

@@ -371,11 +371,17 @@ class Scene:
 
 # ---------------------------------------------------------------- side panel
 class BatteryPanel:
+    """One bar per robot. With more than MAX_ROWS robots it shows only the
+    MAX_ROWS lowest batteries at each moment (dead robots left out), re-sorted
+    every frame, so a big fleet stays readable."""
     SUFFIX = {"to_charger": "  → charger", "queued": "  queued", "charging": "  charging",
               "done": "  done", "dead": "  DEAD"}
+    MAX_ROWS = 20
 
     def __init__(self, fig, rect, sel, B):
-        n = len(sel)
+        self.sel = list(sel)
+        self.dynamic = len(sel) > self.MAX_ROWS
+        n = min(len(sel), self.MAX_ROWS)
         bx = fig.add_axes(rect)
         bx.set_xlim(-0.14 * B, 1.55 * B)
         bx.set_ylim(n - 0.5, -0.5)
@@ -384,18 +390,39 @@ class BatteryPanel:
         line_w = min(13.0, 0.55 * row_pt)
         icon = min(330.0, (0.9 * row_pt) ** 2)
         size = float(np.clip(0.5 * row_pt, 7, 12.5))
-        self.fg, self.txt = [], []
-        for row, i in enumerate(sel):
-            col = color(i)
-            bx.scatter([-0.07 * B], [row], s=icon, fc="white", ec=col, lw=2, zorder=3)
-            bx.text(-0.07 * B, row, str(i), ha="center", va="center", fontsize=size - 2.5,
-                    weight="bold", zorder=4)
+        self.icon, self.num, self.fg, self.txt = [], [], [], []
+        for row in range(n):
+            i = self.sel[row]
+            self.icon.append(bx.scatter([-0.07 * B], [row], s=icon, fc="white", ec=color(i), lw=2, zorder=3))
+            self.num.append(bx.text(-0.07 * B, row, str(i), ha="center", va="center", fontsize=size - 2.5,
+                                    weight="bold", zorder=4))
             bx.plot([0, B], [row, row], color="#dcdcdc", lw=line_w, solid_capstyle="round")
-            self.fg.append(bx.plot([0, B], [row, row], color=col, lw=line_w, solid_capstyle="round")[0])
+            self.fg.append(bx.plot([0, B], [row, row], color=color(i), lw=line_w, solid_capstyle="round")[0])
             self.txt.append(bx.text(1.05 * B, row, "", va="center", fontsize=size))
 
+    def title(self):
+        if self.dynamic:
+            return f"Battery  ({self.MAX_ROWS} lowest of {len(self.sel)} robots)"
+        return "Battery"
+
     def update(self, values, states):
-        for row, (b, st) in enumerate(zip(values, states)):
+        rows = list(zip(self.sel, values, states))
+        if self.dynamic:
+            alive = [r for r in rows if r[2] != "dead"]
+            rows = sorted(alive, key=lambda r: r[1])[:self.MAX_ROWS]
+        for row in range(len(self.fg)):
+            if row >= len(rows):  # fewer live robots than rows
+                self.fg[row].set_data([], [])
+                self.txt[row].set_text("")
+                self.num[row].set_text("")
+                self.icon[row].set_visible(False)
+                continue
+            i, b, st = rows[row]
+            if self.dynamic:  # the robot in this row changes from frame to frame
+                self.fg[row].set_color(color(i))
+                self.icon[row].set_edgecolor(color(i))
+                self.icon[row].set_visible(True)
+                self.num[row].set_text(str(i))
             self.fg[row].set_data([0, max(b, 0.5)], [row, row])
             self.txt[row].set_text(f"{b:3.0f}%" + self.SUFFIX.get(st, ""))
 
@@ -457,8 +484,8 @@ class Dashboard:
                                        weight="bold"))
 
         card(fig, x0, 0.455, w, 0.36)
-        fig.text(x0 + 0.015, 0.78, "Battery", fontsize=15, weight="bold")
         self.panel = BatteryPanel(fig, [x0 + 0.01, 0.462, w - 0.02, 0.305], sel, capacity)
+        fig.text(x0 + 0.015, 0.78, self.panel.title(), fontsize=15, weight="bold")
 
         card(fig, x0, 0.2, w, 0.235)
         fig.text(x0 + 0.015, 0.405, "What just happened", fontsize=15, weight="bold")

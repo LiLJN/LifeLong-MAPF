@@ -45,6 +45,9 @@ Without CMake: `g++ -std=c++17 -O2 -Iinclude src/*.cpp -o warehouse_mapf`
 | `--cbs-window W` | steps in which CBS resolves conflicts | 10 |
 | `--cbs-replan R` | CBS replans at least every R steps | 5 |
 | `--cbs-nodes N` / `--cbs-time S` | CBS node and time limit per replan, then prioritized fallback | 400 / 2 |
+| `--spawn S` | `chargers` (robot i starts on charger i, at most one robot per charger) or `random` (distinct random free cells, any number of robots, same cells for every planner with the same seed) | chargers |
+| `--random-battery` | each robot starts with a random battery, uniform between (cheapest route to its nearest charger + the 10% return reserve) and full; same levels for every planner with the same seed | full |
+| `--lifelong` | endless random tasks instead of fixed goal lists; runs exactly `--steps` steps and reports goals completed (same task stream per robot for every planner) | off |
 | `--steps T` | step limit | 3000 |
 | `--show N` | print the map every N steps | off |
 | `--seed S` | random seed (goal lists and PIBT tie-breaks) | 1 |
@@ -83,6 +86,18 @@ scripts/run_and_view.sh lacam examples/deadend_map.txt
 scripts/run_and_view.sh lacam examples/scattered_map.txt --robots 16 --goals 12 -- --robots 7 9 --start 30 --end 60
 ```
 
+## Benchmarks
+
+- `scripts/compare_planners.py`: fixed goal lists (e.g. 16 robots x 10 goals), steps until every goal is reached and planning time, over several seeds.
+- `scripts/lifelong_benchmark.py`: lifelong throughput. Random spawn, endless random tasks, 1000 steps, for 10/20/30/40/50 robots (16 chargers), PIBT / LaCAM / CBS, over several seeds; goals completed, deaths, stalls and planning time. Writes `output/lifelong_<map>/summary.md`, `results.csv`, `goals.png` and `planning_time.png`.
+
+```bash
+python3 scripts/lifelong_benchmark.py --seeds 1-10
+python3 scripts/lifelong_benchmark.py --random-battery --tag random_battery   # -> output/lifelong_scattered_random_battery/
+python3 scripts/lifelong_benchmark.py --map examples/big_warehouse.txt --robots 25 50 100 150 --seeds 1-3   # stress test
+python3 scripts/lifelong_benchmark.py --map examples/structured_warehouse.txt --planners pibt pibt-noswap lacam cbs
+```
+
 ## Visualize
 
 `visualization/visualize.py` shows a run as a dashboard (same look as the team's CBS visualizer): the map with each robot's battery ring, goal tile, fading trail and shortest route to its goal, plus battery bars, live counts and a "What just happened" feed. Install once with `pip3 install -r visualization/requirements.txt`.
@@ -112,6 +127,9 @@ src/cbs.cpp
 include/simulator.h     robots, goal lists, battery, charging, safety check, logging
 src/simulator.cpp
 src/main.cpp            options, goal lists, wiring
+examples/big_warehouse.txt  64x48 stress-test map, 32 chargers (made by scripts/make_big_warehouse.py):
+                        dense shelving, dead-end pick aisles, a pallet yard and an open area,
+                        joined through narrow doors
 examples/               a hand-written goal file, the dead-end deadlock case, and
                         scattered_map.txt (30x30 scattered obstacles, 2x2 charger bay
                         in each corner, a 1-wide dead-end passage at x=20, y=12-14)

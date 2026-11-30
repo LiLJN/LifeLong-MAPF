@@ -11,6 +11,8 @@
 //   output/trajectory.csv  one row per robot per timestep
 //   (in another folder with --out DIR)
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -45,6 +47,8 @@ struct Options {
     int lacamNodes = 1000;
     bool swap = true;  // PIBT swap rule (PIBT and LaCAM)
     std::string outDir = "output";  // where map.txt and trajectory.csv go
+    bool randomBattery = false;  // random start battery, always enough to reach the nearest charger
+    std::string spawn = "chargers";  // chargers: robot i starts on charger i; random: random free cells
     CBSParams cbs;
     SimParams sim;
 };
@@ -55,6 +59,7 @@ void usage() {
         "                      [--width W] [--height H] [--map FILE] [--goals-file FILE]\n"
         "                      [--battery B] [--connect 4|8] [--kill ID@T] [--show N] [--quiet]\n"
         "                      [--planner pibt|lacam|cbs] [--lacam-nodes N] [--no-swap] [--out DIR]\n"
+        "                      [--spawn chargers|random] [--lifelong] [--random-battery]\n"
         "                      [--cbs-window W] [--cbs-replan R] [--cbs-nodes N] [--cbs-time S]\n"
         "  --kill ID@T   robot ID breaks down at step T (repeatable), to test the planner\n"
         "                around a dead robot\n"
@@ -63,6 +68,14 @@ void usage() {
         "  --lacam-nodes node limit per LaCAM search (default 1000)\n"
         "  --no-swap     turn off the PIBT swap rule (PIBT and LaCAM), for comparison\n"
         "  --out DIR     write map.txt and trajectory.csv to DIR (default output)\n"
+        "  --spawn S     chargers (default: robot i starts on charger i, so at most one robot\n"
+        "                per charger) or random (distinct random free cells, any number of robots;\n"
+        "                the same cells for every planner with the same --seed)\n"
+        "  --random-battery  each robot starts with a random battery, uniform between (cost of\n"
+        "                its cheapest route to the nearest charger + returnReserve) and full;\n"
+        "                the same levels for every planner with the same --seed\n"
+        "  --lifelong    endless random tasks instead of fixed goal lists; runs exactly --steps\n"
+        "                steps and reports goals completed (same task sequence for every planner)\n"
         "  --cbs-window  steps in which CBS resolves conflicts (default 10)\n"
         "  --cbs-replan  CBS replans at least every this many steps (default 5)\n"
         "  --cbs-nodes   CBS high-level node limit per replan (default 400)\n"
@@ -103,6 +116,12 @@ Options parseArgs(int argc, char** argv) {
         else if (a == "--lacam-nodes") o.lacamNodes = std::atoi(val());
         else if (a == "--no-swap") o.swap = false;
         else if (a == "--out") o.outDir = val();
+        else if (a == "--spawn") {
+            o.spawn = val();
+            if (o.spawn != "chargers" && o.spawn != "random") { usage(); std::exit(1); }
+        }
+        else if (a == "--lifelong") o.sim.lifelong = true;
+        else if (a == "--random-battery") o.randomBattery = true;
         else if (a == "--cbs-window") o.cbs.window = std::atoi(val());
         else if (a == "--cbs-replan") o.cbs.replanEvery = std::atoi(val());
         else if (a == "--cbs-nodes") o.cbs.maxNodes = std::atoi(val());
@@ -180,11 +199,34 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;
     }
-    if (static_cast<int>(grid.chargers.size()) < opt.robots) {
-        std::fprintf(stderr, "error: %d robots but only %zu charging stations\n",
+    if (opt.sim.lifelong && !opt.goalsPath.empty()) {
+        std::fprintf(stderr, "error: --lifelong makes its own tasks; drop --goals-file\n");
+        return 1;
+    }
+    if (opt.spawn == "chargers" && static_cast<int>(grid.chargers.size()) < opt.robots) {
+        std::fprintf(stderr, "error: %d robots but only %zu charging stations to start on "
+                             "(use --spawn random for more robots than chargers)\n",
                      opt.robots, grid.chargers.size());
         return 1;
     }
+    // Start cells. Random spawn: distinct free cells that are not chargers, from a
+    // stream that depends only on the seed, so every planner starts the same.
+    std::vector<int> starts;
+    if (opt.spawn == "random") {
+        std::vector<int> cells;
+        for (int id = 0; id < grid.size(); ++id)
+            if (grid.cells[id] == Cell::Free) cells.push_back(id);
+        if (static_cast<int>(cells.size()) < opt.robots) {
+            std::fprintf(stderr, "error: %d robots but only %zu free cells\n", opt.robots, cells.size());
+            return 1;
+        }
+        std::mt19937 spawnRng(opt.seed * 2654435761u + 12345u);
+        std::shuffle(cells.begin(), cells.end(), spawnRng);
+        starts.assign(cells.begin(), cells.begin() + opt.robots);
+    } else {
+        starts.assign(grid.chargers.begin(), grid.chargers.begin() + opt.robots);
+    }
+    opt.sim.taskSeed = opt.seed;
     if (lists.empty() && grid.pickups.empty()) {
         std::fprintf(stderr, "error: map has no pickup cells (free cells next to a shelf)\n");
         return 1;
@@ -205,11 +247,35 @@ int main(int argc, char** argv) {
     else planner = std::make_unique<PIBT>(grid, dist, opt.robots, opt.seed, opt.swap);
     Simulator sim(grid, dist, *planner, opt.sim);
 
-    if (lists.empty()) lists = makeGoalLists(grid, opt.robots, opt.goalsPerRobot, opt.seed);
+    // Start batteries. Random: uniform between what the robot needs to reach its
+    // nearest charger (cheapest route, plus the usual return reserve) and full,
+    // from a stream that depends only on the seed.
+    std::vector<double> startBattery(opt.robots, -1.0);
+    if (opt.randomBattery) {
+        std::mt19937 batRng(opt.seed * 40503u + 977u);
+        double lo = 1e9, hi = 0, sum = 0;
+        for (int i = 0; i < opt.robots; ++i) {
+            double trip = DistanceTable::kInf;
+            for (int c : grid.chargers) trip = std::min(trip, dist.cost(c, starts[i]));
+            const double need = std::min(opt.sim.batteryCapacity,
+                                         trip * opt.sim.moveCost + opt.sim.returnReserve);
+            std::uniform_real_distribution<double> u(need, opt.sim.batteryCapacity);
+            startBattery[i] = std::round(u(batRng) * 2.0) / 2.0;  // to 0.5%
+            startBattery[i] = std::max(startBattery[i], need);
+            lo = std::min(lo, startBattery[i]);
+            hi = std::max(hi, startBattery[i]);
+            sum += startBattery[i];
+        }
+        std::printf("random start battery: %.1f to %.1f, mean %.1f\n", lo, hi, sum / opt.robots);
+    }
+    if (opt.sim.lifelong) lists.assign(opt.robots, {});  // tasks are drawn as the run goes
+    else if (lists.empty()) lists = makeGoalLists(grid, opt.robots, opt.goalsPerRobot, opt.seed);
     for (int i = 0; i < opt.robots; ++i) {
-        const int start = grid.chargers[i];  // robot i starts here; it charges at whichever charger is closest
-        sim.addRobot(start, lists[i]);
-        std::printf("robot %d  start (%d,%d)  goals:", i, grid.xOf(start), grid.yOf(start));
+        const int start = starts[i];  // it charges at whichever charger suits it, not necessarily this one
+        sim.addRobot(start, lists[i], startBattery[i]);
+        std::printf("robot %d  start (%d,%d)  battery %.1f  goals:", i, grid.xOf(start), grid.yOf(start),
+                    startBattery[i] < 0 ? opt.sim.batteryCapacity : startBattery[i]);
+        if (opt.sim.lifelong) std::printf(" endless random tasks");
         for (int g : lists[i]) std::printf(" (%d,%d)", grid.xOf(g), grid.yOf(g));
         std::printf("\n");
     }

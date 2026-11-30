@@ -124,7 +124,7 @@ if [[ $STATUS -ne 0 && $STATUS -ne 2 ]]; then  # 2 = ran, but not every robot fi
 fi
 
 # Short summary from the report.
-grep -E "^(all robots finished|robots died|survivors finished|makespan|goals reached|stall warnings)" "$OUT/log.txt" | sed 's/^/  /'
+grep -E "^(mode|all robots finished|goals completed|robots died|survivors finished|makespan|goals reached|stall warnings|planning time)" "$OUT/log.txt" | sed 's/^/  /'
 grep -E "^(LaCAM|CBS):" "$OUT/log.txt" | sed 's/^/  /' || true
 echo
 echo "files:  output/$NAME/{map.txt,trajectory.csv,log.txt,command.txt}"

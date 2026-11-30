@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <chrono>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -44,13 +45,14 @@ Simulator::Simulator(const Grid& grid, DistanceTable& dist, MAPFPlanner& planner
             }
 }
 
-void Simulator::addRobot(int start, const std::vector<int>& tasks) {
+void Simulator::addRobot(int start, const std::vector<int>& tasks, double battery) {
     Robot r;
     r.id = static_cast<int>(robots_.size());
     r.pos = r.start = start;
     r.tasks.assign(tasks.begin(), tasks.end());
     r.totalTasks = static_cast<int>(tasks.size());
-    r.battery = p_.batteryCapacity;
+    r.battery = battery < 0.0 ? p_.batteryCapacity : std::min(battery, p_.batteryCapacity);
+    taskRng_.emplace_back(p_.taskSeed * 1000003u + static_cast<unsigned>(r.id) * 7919u + 1u);
     // A robot that starts on a free charger owns it until it leaves for a task.
     if (grid_.cells[start] == Cell::Charger && queue_[start].empty()) {
         queue_[start].push_back(r.id);
@@ -265,8 +267,20 @@ void Simulator::yieldIfCritical(Robot& r) {
 // start charging soonest. A task is skipped only if even a full battery,
 // starting from that charger, is not enough. (The margin is only an estimate:
 // PIBT can push a robot around. checkReturn() makes sure it gets back in time.)
+// Lifelong mode: give the robot its next random task when it has none.
+void Simulator::refillTasks(Robot& r) {
+    if (!p_.lifelong || !r.tasks.empty() || grid_.pickups.empty()) return;
+    std::uniform_int_distribution<size_t> pick(0, grid_.pickups.size() - 1);
+    int g = grid_.pickups[pick(taskRng_[r.id])];
+    if (g == r.pos && grid_.pickups.size() > 1) g = grid_.pickups[pick(taskRng_[r.id])];
+    r.tasks.push_back(g);
+    ++r.totalTasks;
+}
+
 void Simulator::assignNext(Robot& r) {
-    while (!r.tasks.empty()) {
+    // (In lifelong mode the list never runs out; the cap only guards against a
+    // robot that can reach no task at all.)
+    for (int tries = 0; (refillTasks(r), !r.tasks.empty()) && tries < 1000; ++tries) {
         const int task = r.tasks.front();
         // Turned back from this task to charge too often: the estimate says it is
         // in range, but in practice the battery never lasts. Skip it.
@@ -609,7 +623,13 @@ bool Simulator::run() {
         std::vector<double> battery(robots_.size());
         for (size_t i = 0; i < robots_.size(); ++i) battery[i] = robots_[i].battery / p_.moveCost;
         planner_.setBatteries(battery);
+        const auto planStart = std::chrono::steady_clock::now();
         const Config next = planner_.step(cur, goals, urgent);
+        const double planSecs =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - planStart).count();
+        planSeconds_ += planSecs;
+        planMaxSeconds_ = std::max(planMaxSeconds_, planSecs);
+        ++planCalls_;
 
         std::string why;
         if (!validate(cur, next, &why)) {
@@ -637,11 +657,13 @@ bool Simulator::run() {
                     r.battery -= p_.waitCost;
                 }
             }
-            // Out of battery: dead, unless it just reached its own charger (it plugs in).
+            // Out of battery: dead, unless it is on its own charger, either just
+            // arriving or already plugged in (it charges from the next step on).
             if (r.battery <= 0.0) {
                 r.battery = 0.0;
-                const bool docking = r.state == RobotState::ToCharger && r.pos == r.charger;
-                if (!docking) died.push_back(r.id);
+                const bool plugged = (r.state == RobotState::ToCharger || r.state == RobotState::Charging) &&
+                                     r.pos == r.charger;
+                if (!plugged) died.push_back(r.id);
             }
             for (const auto& [id, at] : p_.kills)
                 if (id == r.id && at == t_ && (died.empty() || died.back() != r.id)) died.push_back(r.id);
@@ -656,6 +678,7 @@ bool Simulator::run() {
 
         if (p_.showEvery > 0 && t_ % p_.showEvery == 0) printMap(std::cout);
     }
+    if (p_.lifelong) return deaths_ == 0;  // runs to maxSteps by design
     return finished_ && deaths_ == 0;
 }
 
@@ -733,12 +756,17 @@ void Simulator::printReport(std::ostream& os) const {
         queued += r.queuedSteps;
     }
     os << "\n=== RESULT (" << planner_.name() << ") ===\n";
-    os << "all robots finished : " << (finished_ && deaths_ == 0 ? "yes" : "no") << "\n";
+    if (p_.lifelong)
+        os << "mode                : lifelong, endless random tasks, " << t_ << " steps\n"
+           << "goals completed     : " << done << "\n";
+    else
+        os << "all robots finished : " << (finished_ && deaths_ == 0 ? "yes" : "no") << "\n";
     os << "robots died         : " << deaths_ << "\n";
-    if (deaths_ > 0)
+    if (deaths_ > 0 && !p_.lifelong)
         os << "survivors finished  : " << (finished_ ? "yes" : "no") << "\n";
     os << "makespan (steps)    : " << t_ << "\n";
     os << "goals reached       : " << done << " / " << total;
+    if (p_.lifelong) os << "  (the rest were in progress at the end)";
     if (skipped) os << "  (" << skipped << " skipped)";
     if (lost) os << "  (" << lost << " lost with dead robots)";
     os << "\n";
@@ -746,7 +774,11 @@ void Simulator::printReport(std::ostream& os) const {
        << (t_ > 0 ? static_cast<double>(done) / t_ : 0.0) << " goals/step\n";
     os << "total moves         : " << moves << "\n";
     os << "steps spent queued  : " << queued << "\n";
-    os << "stall warnings      : " << stalls << "\n\n";
+    os << "stall warnings      : " << stalls << "\n";
+    os << "planning time       : " << std::setprecision(1) << 1000.0 * planSeconds_ << " ms total, "
+       << std::setprecision(3) << (planCalls_ ? 1000.0 * planSeconds_ / planCalls_ : 0.0) << " ms avg / "
+       << std::setprecision(3) << 1000.0 * planMaxSeconds_ << " ms max per step (" << planCalls_
+       << " steps)\n\n";
     os << " id  start     goals   moves  charges  battery  finished_at  stalls\n";
     // finished_at shows "died N" for a robot that died at step N.
     for (const Robot& r : robots_) {
