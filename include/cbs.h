@@ -53,13 +53,17 @@ struct CBSParams {
     double timeLimit = 2.0;    // seconds per CBS call
     int restarts = 40;         // prioritized-planning attempts in the fallback
     double waitCost = 0.25;    // battery per waited step off a charger
+    // ECBS (Barer et al. 2014): w > 1 turns CBS into bounded-suboptimal ECBS. Both levels
+    // then use focal search: among the candidates whose cost is within w x the lower bound,
+    // take the one with the fewest conflicts. Solutions cost at most w x optimal.
+    double w = 1.0;
 };
 
 class CBS : public MAPFPlanner {
 public:
     CBS(const Grid& grid, DistanceTable& dist, int numRobots, unsigned seed, CBSParams params = {});
 
-    std::string name() const override { return "CBS"; }
+    std::string name() const override { return ecbs() ? "ECBS" : "CBS"; }
     void setBatteries(const std::vector<double>& battery) override { battery_ = battery; }
     Config step(const Config& current, const std::vector<int>& goals,
                 const std::vector<char>& urgent) override;
@@ -78,7 +82,21 @@ private:
     struct LowResult {
         Path path;
         double cost = 0.0;
+        double lb = 0.0;   // ECBS: lower bound on this robot's optimal cost (f-min of OPEN)
         bool ok = false;
+    };
+    // ECBS: how many times each (cell, t) and (midpoint, t) inside the window is used by
+    // the other robots' current paths; the focal search counts the conflicts of a move with it.
+    struct ConflictTable {
+        std::unordered_map<long long, int> vertex, mid;
+    };
+    struct ECBSNode {
+        double cost = 0.0, lb = 0.0;
+        int conflicts = 0;
+        long tie = 0;
+        std::vector<std::shared_ptr<const Constraints>> cons;
+        std::vector<std::shared_ptr<const Path>> paths;
+        std::vector<double> costs, lbs;
     };
     struct Conflict {
         bool vertex = true;
@@ -101,6 +119,14 @@ private:
 
     void replan(const Config& cur, const std::vector<int>& goals);
     bool runCBS(const Config& starts, const std::vector<int>& goals, std::vector<Path>& out);
+    bool runECBS(const Config& starts, const std::vector<int>& goals, std::vector<Path>& out);
+    bool ecbs() const { return p_.w > 1.0; }
+    void addToTable(ConflictTable& ct, const Path& path, int sign = 1) const;
+    int pathConflicts(const ConflictTable& ct, const Path& path) const;
+    int countConflicts(const std::vector<std::shared_ptr<const Path>>& paths) const;
+    LowResult lowLevelFocal(int i, int start, int goal, const Constraints& cons, const ConflictTable& ct);
+    LowResult lowLevelFocalBounded(int start, int goal, const Constraints& cons, double battery,
+                                   const ConflictTable& ct);
     bool prioritized(const Config& starts, const std::vector<int>& goals, std::vector<Path>& out);
     bool prioritizedOnce(const Config& starts, const std::vector<int>& goals,
                          const std::vector<int>& order, std::vector<Path>& out);
