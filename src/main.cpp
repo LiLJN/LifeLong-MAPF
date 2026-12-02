@@ -3,7 +3,7 @@
 //   ./warehouse_mapf [--robots 10] [--goals 8] [--seed 1] [--steps 3000]
 //                    [--width 32] [--height 20] [--map file.txt] [--goals-file goals.txt]
 //                    [--battery 100] [--connect 8] [--kill ID@T ...] [--show N] [--quiet]
-//                    [--planner pibt|lacam|cbs] [--lacam-nodes N]
+//                    [--planner pibt|lacam|cbs|ecbs] [--lacam-nodes N] [--ecbs-w W]
 //                    [--cbs-window W] [--cbs-replan R] [--cbs-nodes N] [--cbs-time S]
 //
 // Outputs:
@@ -50,6 +50,7 @@ struct Options {
     bool randomBattery = false;  // random start battery, always enough to reach the nearest charger
     std::string spawn = "chargers";  // chargers: robot i starts on charger i; random: random free cells
     CBSParams cbs;
+    double ecbsW = 1.2;  // ECBS suboptimality factor
     SimParams sim;
 };
 
@@ -58,13 +59,14 @@ void usage() {
         "usage: warehouse_mapf [--robots N] [--goals K] [--seed S] [--steps T]\n"
         "                      [--width W] [--height H] [--map FILE] [--goals-file FILE]\n"
         "                      [--battery B] [--charge-rate R] [--no-battery] [--connect 4|8] [--kill ID@T] [--show N] [--quiet]\n"
-        "                      [--planner pibt|lacam|cbs] [--lacam-nodes N] [--no-swap] [--out DIR]\n"
+        "                      [--planner pibt|lacam|cbs|ecbs] [--lacam-nodes N] [--no-swap] [--out DIR]\n"
         "                      [--spawn chargers|random] [--lifelong] [--random-battery]\n"
         "                      [--cbs-window W] [--cbs-replan R] [--cbs-nodes N] [--cbs-time S]\n"
         "  --kill ID@T   robot ID breaks down at step T (repeatable), to test the planner\n"
         "                around a dead robot\n"
         "  --planner     pibt (default), lacam (search on top of PIBT; gets out of dead ends),\n"
-        "                or cbs (windowed CBS, battery-aware A*, prioritized fallback)\n"
+        "                cbs (windowed CBS, battery-aware A*, prioritized fallback), or ecbs\n"
+        "                (the same CBS with focal search at both levels, bounded suboptimal)\n"
         "  --lacam-nodes node limit per LaCAM search (default 1000)\n"
         "  --no-swap     turn off the PIBT swap rule (PIBT and LaCAM), for comparison\n"
         "  --out DIR     write map.txt and trajectory.csv to DIR (default output)\n"
@@ -82,7 +84,8 @@ void usage() {
         "  --cbs-window  steps in which CBS resolves conflicts (default 10)\n"
         "  --cbs-replan  CBS replans at least every this many steps (default 5)\n"
         "  --cbs-nodes   CBS high-level node limit per replan (default 400)\n"
-        "  --cbs-time    CBS time limit per replan in seconds (default 2)");
+        "  --cbs-time    CBS time limit per replan in seconds (default 2)\n"
+        "  --ecbs-w      ECBS suboptimality factor (default 1.2; paths cost at most w x optimal)");
 }
 
 Options parseArgs(int argc, char** argv) {
@@ -116,7 +119,7 @@ Options parseArgs(int argc, char** argv) {
         }
         else if (a == "--planner") {
             o.planner = val();
-            if (o.planner != "pibt" && o.planner != "lacam" && o.planner != "cbs") { usage(); std::exit(1); }
+            if (o.planner != "pibt" && o.planner != "lacam" && o.planner != "cbs" && o.planner != "ecbs") { usage(); std::exit(1); }
         }
         else if (a == "--lacam-nodes") o.lacamNodes = std::atoi(val());
         else if (a == "--no-swap") o.swap = false;
@@ -131,6 +134,7 @@ Options parseArgs(int argc, char** argv) {
         else if (a == "--cbs-replan") o.cbs.replanEvery = std::atoi(val());
         else if (a == "--cbs-nodes") o.cbs.maxNodes = std::atoi(val());
         else if (a == "--cbs-time") o.cbs.timeLimit = std::atof(val());
+        else if (a == "--ecbs-w") o.ecbsW = std::atof(val());
         else if (a == "--show") o.sim.showEvery = std::atoi(val());
         else if (a == "--quiet") o.sim.verbose = false;
         else { usage(); std::exit(a == "--help" || a == "-h" ? 0 : 1); }
@@ -245,7 +249,8 @@ int main(int argc, char** argv) {
     std::unique_ptr<MAPFPlanner> planner;
     if (opt.planner == "lacam") {
         planner = std::make_unique<LaCAM>(grid, dist, opt.robots, opt.seed, opt.lacamNodes, opt.swap);
-    } else if (opt.planner == "cbs") {
+    } else if (opt.planner == "cbs" || opt.planner == "ecbs") {
+        if (opt.planner == "ecbs") opt.cbs.w = opt.ecbsW;
         opt.cbs.waitCost = opt.sim.waitCost / opt.sim.waitStepsPerCost / opt.sim.moveCost;
         planner = std::make_unique<CBS>(grid, dist, opt.robots, opt.seed, opt.cbs);
     }
