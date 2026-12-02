@@ -15,6 +15,7 @@ A small C++17 simulation for exploring multi-robot path planning. It sets up:
   - `pibt` (default): PIBT, one greedy step at a time, with the swap rule from Okumura's "Engineering LaCAM*" (2024): when two robots meet head-on in a corridor or dead end (or one is parked on its goal in the way), the outer one backs out and pulls the other along until they reach a cell where they can trade places. Without it (`--no-swap`), PIBT can wait forever in a dead end. The rule is adapted to only fire for head-on or parked robots; the paper's version also fired for robots heading the same way, which made them bob back and forth in aisles.
   - `lacam`: LaCAM, a search over whole configurations that uses PIBT (with the swap rule) to generate each next configuration. It acts like PIBT until PIBT gets stuck, then tries the moves PIBT would never pick, so it gets robots out of dead ends. Each step it plans to the current goals and follows that plan until a goal changes. If a search hits `--lacam-nodes` without reaching every goal, it takes a step toward the best configuration it found.
   - `cbs`: windowed Conflict-Based Search, ported from the team's `cbs.py`. The low level is a space-time A* whose path cost is battery (straight 1, diagonal 1.5, wait 0.25) and which prunes paths the battery can't cover. The high level resolves vertex conflicts and same-midpoint moves (swaps, crossing diagonals) inside a `--cbs-window`-step window. It replans every `--cbs-replan` steps or when a goal changes, and falls back to prioritized planning if CBS hits its node or time limit. A safety layer makes a robot wait if a move would still collide. Because only the window is checked, CBS is short-sighted: if waiting through the window is cheaper than backing out, it waits. With the default 10-step window, a robot in the dead-end example waits until it runs low on battery; with `--cbs-window 30` CBS solves it in 22 steps.
+  - `ecbs`: the same windowed CBS as `cbs` (same window, replanning, node/time limits, battery-aware low level and prioritized fallback), made bounded-suboptimal with focal search (Barer et al. 2014). Low level: among states with f ≤ w·f_min, expand the one whose partial path conflicts with the fewest other robots. High level: among constraint-tree nodes with cost ≤ w·LB (LB = sum of the robots' lower bounds), expand the one with the fewest conflicting pairs. Plans cost at most w × optimal; `--ecbs-w` sets w (default 1.2). On the big warehouse the search finishes far more often than CBS's (98% of replans at 100 robots against 4%), at a higher cost per node.
 - An independent safety check every step: no robot jumps or enters a shelf, no two robots share a cell, no two robots swap, and no two diagonal moves cross inside the same 2x2 square. Also a stall detector that flags possible deadlocks.
 
 ## Build and run
@@ -39,12 +40,13 @@ Without CMake: `g++ -std=c++17 -O2 -Iinclude src/*.cpp -o warehouse_mapf`
 | `--battery B` | battery capacity (a straight move costs 1, a diagonal 1.5) | 100 |
 | `--connect 4\|8` | 4-connected or 8-connected moves | 8 |
 | `--kill ID@T` | robot ID breaks down at step T (repeatable), to test planning around a dead robot | none |
-| `--planner P` | `pibt`, `lacam` or `cbs` | pibt |
+| `--planner P` | `pibt`, `lacam`, `cbs` or `ecbs` | pibt |
 | `--lacam-nodes N` | node limit per LaCAM search (higher = tries harder, slower) | 1000 |
 | `--no-swap` | turn off the PIBT swap rule (in `pibt` and `lacam`), for comparison | swap on |
 | `--cbs-window W` | steps in which CBS resolves conflicts | 10 |
 | `--cbs-replan R` | CBS replans at least every R steps | 5 |
 | `--cbs-nodes N` / `--cbs-time S` | CBS node and time limit per replan, then prioritized fallback | 400 / 2 |
+| `--ecbs-w W` | ECBS suboptimality factor (plans cost at most W × optimal) | 1.2 |
 | `--spawn S` | `chargers` (robot i starts on charger i, at most one robot per charger) or `random` (distinct random free cells, any number of robots, same cells for every planner with the same seed) | chargers |
 | `--random-battery` | each robot starts with a random battery, uniform between (cheapest route to its nearest charger + the 10% return reserve) and full; same levels for every planner with the same seed | full |
 | `--charge-rate R` | battery gained per step on a charger | 4 |
@@ -65,7 +67,7 @@ Coordinates are 0-indexed: `x` is the column, `y` is the row, and (0,0) is the t
 
 ## Run one planner on one map
 
-`scripts/run_planner.sh <pibt|lacam|cbs> <map file or "warehouse"> [simulator options]` builds if needed, runs, and keeps the result in `output/<map>_<algorithm>/` (`map.txt`, `trajectory.csv`, `log.txt`, `command.txt`). A goal file named like the map (`deadend_map.txt` → `deadend_goals.txt`) is used automatically. `--name NAME` picks the folder name, `--view` opens the visualizer afterwards.
+`scripts/run_planner.sh <pibt|lacam|cbs|ecbs> <map file or "warehouse"> [simulator options]` builds if needed, runs, and keeps the result in `output/<map>_<algorithm>/` (`map.txt`, `trajectory.csv`, `log.txt`, `command.txt`). A goal file named like the map (`deadend_map.txt` → `deadend_goals.txt`) is used automatically. `--name NAME` picks the folder name, `--view` opens the visualizer afterwards.
 
 ```bash
 scripts/run_planner.sh lacam examples/scattered_map.txt --robots 16 --goals 12 --seed 1
@@ -99,7 +101,7 @@ python3 scripts/lifelong_benchmark.py --random-battery --tag random_battery   # 
 python3 scripts/lifelong_benchmark.py --map examples/big_warehouse.txt --robots 100 200 300 400 500 --extra="--no-battery" --tag speed_nobattery
 python3 scripts/lifelong_benchmark.py --map examples/big_warehouse.txt --robots 25 50 100 150 --seeds 1-3   # stress test
 python3 scripts/lifelong_benchmark.py --map "examples/big_warehouse_r{robots}.txt" --robots 100 200 300 400 500   # 1 charger per 6 robots
-python3 scripts/lifelong_benchmark.py --map examples/structured_warehouse.txt --planners pibt pibt-noswap lacam cbs
+python3 scripts/lifelong_benchmark.py --map examples/structured_warehouse.txt --planners pibt pibt-noswap lacam cbs ecbs
 ```
 
 ## Visualize
@@ -126,7 +128,7 @@ include/pibt.h          PIBT planner
 src/pibt.cpp
 include/lacam.h         LaCAM planner (search on top of PIBT)
 src/lacam.cpp
-include/cbs.h           windowed CBS planner with prioritized fallback
+include/cbs.h           windowed CBS planner with prioritized fallback; ECBS when w > 1
 src/cbs.cpp
 include/simulator.h     robots, goal lists, battery, charging, safety check, logging
 src/simulator.cpp
@@ -145,7 +147,7 @@ examples/               a hand-written goal file, the dead-end deadlock case, an
 ## Things to try
 
 1. **Dead end: PIBT vs LaCAM.** Run `./build/warehouse_mapf --map examples/deadend_map.txt --goals-file examples/deadend_goals.txt`, then again with `--planner lacam`. Both get both robots to their goals; add `--no-swap` to see plain PIBT loop in the corridor.
-2. **Compare planners on the scattered map.** `./build/warehouse_mapf --map examples/scattered_map.txt --robots 16 --goals 12 --planner cbs` (or `pibt`, `lacam`). Use `--battery 100` or more: with 60, tasks far from every charger are skipped.
+2. **Compare planners on the scattered map.** `./build/warehouse_mapf --map examples/scattered_map.txt --robots 16 --goals 12 --planner cbs` (or `pibt`, `lacam`, `ecbs`). Use `--battery 100` or more: with 60, tasks far from every charger are skipped.
 3. **Add another planner.** Subclass `MAPFPlanner` (as `PIBT` and `LaCAM` do) and add it to the `--planner` choice in `main.cpp`.
 4. **Smarter task assignment.** Right now goal lists are fixed per robot. Try a shared task queue where the nearest idle robot takes the next task.
 5. **Change the map.** Make wider aisles, one-way aisles, or dead-end shelving, and compare throughput (`goals reached / makespan`).
