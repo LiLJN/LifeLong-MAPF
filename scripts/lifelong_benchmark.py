@@ -46,7 +46,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "build", "warehouse_mapf")
 LABEL = {"pibt": "PIBT (swap)", "pibt-noswap": "PIBT (no swap)", "lacam": "LaCAM + PIBT",
-         "lacam-noswap": "LaCAM (no swap)", "cbs": "CBS"}
+         "lacam-noswap": "LaCAM (no swap)", "cbs": "CBS", "ecbs": "ECBS (w = 1.2)"}
 
 
 def parse_seeds(text):
@@ -59,8 +59,8 @@ def parse_seeds(text):
 
 def planner_args(name):
     base, _, variant = name.partition("-")
-    if base not in ("pibt", "lacam", "cbs") or variant not in ("", "noswap"):
-        sys.exit(f"unknown planner '{name}' (use pibt, lacam, cbs, pibt-noswap, lacam-noswap)")
+    if base not in ("pibt", "lacam", "cbs", "ecbs") or variant not in ("", "noswap"):
+        sys.exit(f"unknown planner '{name}' (use pibt, lacam, cbs, ecbs, pibt-noswap, lacam-noswap)")
     return ["--planner", base] + (["--no-swap"] if variant else [])
 
 
@@ -115,7 +115,7 @@ def plots(rows, args, base):
         print("(matplotlib missing: no plots)")
         return
     colors = {"pibt": "#2f855a", "pibt-noswap": "#9ae6b4", "lacam": "#6b46c1",
-              "lacam-noswap": "#b794f4", "cbs": "#c53030"}
+              "lacam-noswap": "#b794f4", "cbs": "#c53030", "ecbs": "#b7791f"}
     for key, fname, ylabel, logy in (("goals_completed", "goals.png", f"goals completed in {args.steps} steps", False),
                                      ("plan_ms_avg_step", "planning_time.png", "planning time per step (ms)", True)):
         fig, ax = plt.subplots(figsize=(7.5, 4.8), dpi=130)
@@ -145,7 +145,7 @@ def main():
     p.add_argument("--map", default=os.path.join(ROOT, "examples", "scattered_map.txt"))
     p.add_argument("--robots", type=int, nargs="+", default=[10, 20, 30, 40, 50])
     p.add_argument("--planners", nargs="+", default=["pibt", "lacam", "cbs"],
-                   help="any of pibt, lacam, cbs, pibt-noswap, lacam-noswap")
+                   help="any of pibt, lacam, cbs, ecbs, pibt-noswap, lacam-noswap")
     p.add_argument("--seeds", default="1-5", help="e.g. 1-5 or 1,3,7 (default 1-5)")
     p.add_argument("--steps", type=int, default=1000)
     p.add_argument("--workers", type=int, default=4)

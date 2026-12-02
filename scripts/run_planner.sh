@@ -3,7 +3,7 @@
 #
 #   scripts/run_planner.sh <algorithm> <map> [options] [simulator options]
 #
-#   algorithm   pibt | lacam | cbs
+#   algorithm   pibt | lacam | cbs | ecbs
 #   map         a map file (e.g. examples/scattered_map.txt), or "warehouse"
 #               for the generated 32x20 warehouse
 #
@@ -48,8 +48,8 @@ ALGO="$1"
 MAP="$2"
 shift 2
 case "$ALGO" in
-    pibt | lacam | cbs) ;;
-    *) echo "error: algorithm must be pibt, lacam or cbs (got '$ALGO')" >&2; exit 1 ;;
+    pibt | lacam | cbs | ecbs) ;;
+    *) echo "error: algorithm must be pibt, lacam, cbs or ecbs (got '$ALGO')" >&2; exit 1 ;;
 esac
 
 # Split this script's options from the simulator's.

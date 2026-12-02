@@ -48,10 +48,10 @@ def parse_seeds(text):
 
 
 def planner_args(name):
-    """'pibt', 'lacam', 'cbs', or one of those plus '-noswap' (swap rule off)."""
+    """'pibt', 'lacam', 'cbs', 'ecbs', or pibt/lacam plus '-noswap' (swap rule off)."""
     base, _, variant = name.partition("-")
-    if base not in ("pibt", "lacam", "cbs") or variant not in ("", "noswap"):
-        sys.exit(f"unknown planner '{name}' (use pibt, lacam, cbs, pibt-noswap, lacam-noswap)")
+    if base not in ("pibt", "lacam", "cbs", "ecbs") or variant not in ("", "noswap"):
+        sys.exit(f"unknown planner '{name}' (use pibt, lacam, cbs, ecbs, pibt-noswap, lacam-noswap)")
     return ["--planner", base] + (["--no-swap"] if variant else [])
 
 
@@ -116,7 +116,7 @@ def main():
     p.add_argument("--goals", type=int, default=10, help="goals per robot (default 10)")
     p.add_argument("--seeds", default="1-10", help="e.g. 1-10 or 1,4,7 (default 1-10)")
     p.add_argument("--planners", nargs="+", default=["pibt", "pibt-noswap", "lacam", "cbs"],
-                   help="any of pibt, lacam, cbs, pibt-noswap, lacam-noswap")
+                   help="any of pibt, lacam, cbs, ecbs, pibt-noswap, lacam-noswap")
     p.add_argument("--extra", default="", help="other simulator options, in quotes")
     args = p.parse_args()
     args.map = os.path.abspath(args.map)

@@ -3,7 +3,7 @@
 #
 #   scripts/run_and_view.sh <algorithm> <map> [run options] [-- visualizer options]
 #
-#   algorithm   pibt | lacam | cbs
+#   algorithm   pibt | lacam | cbs | ecbs
 #   map         a map file (e.g. examples/deadend_map.txt), or "warehouse"
 #
 # Run options (before --) go to scripts/run_planner.sh: --name NAME and any
@@ -31,7 +31,7 @@ if [[ $# -ge 1 && ( "$1" == "-h" || "$1" == "--help" ) ]]; then
     exit 0
 fi
 if [[ $# -lt 2 ]]; then
-    echo "usage: scripts/run_and_view.sh <pibt|lacam|cbs> <map file | warehouse> [run options] [-- visualizer options]" >&2
+    echo "usage: scripts/run_and_view.sh <pibt|lacam|cbs|ecbs> <map file | warehouse> [run options] [-- visualizer options]" >&2
     exit 1
 fi
 
